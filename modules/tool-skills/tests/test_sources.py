@@ -18,6 +18,44 @@ from amplifier_module_tool_skills.sources import _resolve_remote_source
 _CLONE_SEAM = "amplifier_module_tool_skills.sources._run_clone"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared", [False, True])
+async def test_source_admission_uses_included_skills_before_any_cache_or_clone(tmp_path, monkeypatch, shared):
+    pytest.importorskip("amplifier_foundation.sources.policy")
+    from amplifier_foundation.paths.resolution import ResolvedSource
+    from amplifier_foundation.sources.policy import source_resolution_policy
+    source = "git+https://github.com/example/included@main#subdirectory=skills"
+    root = tmp_path / "included"
+    skills = root / "skills"
+    skills.mkdir(parents=True)
+    (skills / "SKILL.md").write_text("Included skill")
+    if shared:
+        monkeypatch.setenv("AMPLIFIER_SOURCE_STORE", str(tmp_path / "store"))
+    else:
+        monkeypatch.delenv("AMPLIFIER_SOURCE_STORE", raising=False)
+    observed = []
+    def admit(uri, *, base_path):
+        observed.append((uri, base_path))
+        return ResolvedSource(active_path=skills, source_root=root)
+    with patch(_CLONE_SEAM, side_effect=AssertionError("No clone permitted")), \
+         patch("amplifier_foundation.sources.shared.resolve_shared_source", side_effect=AssertionError("No shared-store resolution permitted")), \
+         source_resolution_policy(admit):
+        assert await _resolve_remote_source(source, tmp_path / "cache") == skills
+    assert observed == [(source, Path.cwd())]
+    assert not (tmp_path / "cache").exists()
+
+
+@pytest.mark.asyncio
+async def test_source_admission_denial_never_falls_back_to_clone(tmp_path):
+    pytest.importorskip("amplifier_foundation.sources.policy")
+    from amplifier_foundation.sources.policy import SourceResolutionDenied, source_resolution_policy
+    def deny(uri, *, base_path):
+        raise SourceResolutionDenied("Not included")
+    with patch(_CLONE_SEAM, side_effect=AssertionError("No clone permitted")), source_resolution_policy(deny):
+        with pytest.raises(SourceResolutionDenied, match="Not included"):
+            await _resolve_remote_source("git+https://github.com/example/missing@main", tmp_path / "cache")
+
+
 def _compute_cache_path(source: str, cache_dir: Path) -> Path:
     """Compute the expected cache directory path for a given source URL.
 
@@ -288,7 +326,10 @@ async def test_shared_bundle_and_skills_read_one_exact_checkout(tmp_path, monkey
         assert await _resolve_remote_source(url + '#subdirectory=skills', cache / 'skills') == skills
     assert skills == bundle.source_root / 'skills'
     assert (skills / 'SKILL.md').read_text() == 'skill'
-    assert not (cache / 'skills').exists()
+    # Foundation may create a per-source lock in this cache. It must not
+    # materialize a second skills checkout or metadata beside the shared one.
+    assert not list((cache / 'skills').glob('*/.amplifier_cache_meta.json'))
+    assert not any(path.is_dir() for path in (cache / 'skills').glob('*'))
 
 
 @pytest.mark.asyncio
