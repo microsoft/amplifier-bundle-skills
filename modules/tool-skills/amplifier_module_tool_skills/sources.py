@@ -247,6 +247,19 @@ async def _resolve_remote_source(source: str, cache_dir: Path) -> Path | None:
     Returns:
         Path to cached local directory, or None if resolution fails.
     """
+    # Embedding hosts may already own an immutable, verified source snapshot.
+    # Consult the same context-local admission used by Foundation's resolver
+    # before either the shared store or this tool's legacy clone path. Preserve
+    # the authored selector exactly; a denial must not become a network retry.
+    try:
+        from amplifier_foundation.sources.policy import admitted_source
+    except ImportError:
+        admitted_source = None  # Older Foundation retains existing behavior.
+    if admitted_source is not None:
+        admitted = admitted_source(source, base_path=Path.cwd())
+        if admitted is not None:
+            return admitted.active_path
+
     try:
         from amplifier_foundation.sources.shared import resolve_shared_source
     except ImportError:
