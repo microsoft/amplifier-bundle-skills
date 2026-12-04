@@ -328,6 +328,171 @@ Available skills (use load_skill tool):
 3. **Get metadata**: `load_skill(info="skill-name")` - Metadata only
 4. **Load content**: `load_skill(skill_name="skill-name")` - Full content
 
+### Skills from a connected MCP server
+
+When a trusted connection owner contributes an already connected server that
+negotiated the [MCP Skills extension](https://modelcontextprotocol.io/extensions/skills/overview),
+`load_skill(list=true)` and `load_skill(search="review")` include `remote_skills`.
+No additional server definition is needed. The plain released `tool-mcp`
+does **not** supply this contributor; the [paired `tool-mcp` draft](https://github.com/microsoft/amplifier-module-tool-mcp/pull/21)
+supplies the connection, not a Skills server. With no provider the tool returns its
+ordinary local results. Discovery does not open connections, probe URLs from
+project files, or authenticate on the user's behalf.
+
+**Support profile (2026-12-03).** [SEP-2640](https://modelcontextprotocol.io/seps/2640-skills-extension)
+is Final; the [released Skills specification](https://github.com/modelcontextprotocol/ext-skills/blob/c040fe23ec084fbb540390f994a50c8c75e72f7b/specification/beta/skills.mdx)
+is Beta (`v0.1.0`, base MCP `2026-07-28`). This is a static-manifest consumer,
+not general host or SDK conformance. It uses `skills/list`, `skills/get` and
+`resources/read`; each must return `resultType: "complete"`, a nonnegative integer
+`ttlMs`, and `cacheScope: "private"` or `"public"`. It never invokes optional
+`resources/directory/read` and declines `"dynamic"` rather than approving
+unverifiable content. Neither content nor approvals are persisted on disk.
+Run `python -m pytest -q tests/test_remote_skills.py tests/test_mcp_contributions.py`
+from `modules/tool-skills`; the paired draft documents the real-transport checks.
+
+**Choosing servers.** These are `tool-skills` module settings (not `load_skill`
+arguments). Leave all three out for the default: at session ready, list metadata
+from all eligible connections. For an explicit alternative:
+
+```yaml
+# config on the existing tool-skills entry
+config:
+  mcp_auto_discover: false
+  mcp_servers: [docs]  # existing host-assigned labels, never URLs or commands
+  mcp_catalog: lazy    # do not list skills at session ready
+```
+
+| `mcp_auto_discover` | `mcp_servers` | Eligible sources |
+| --- | --- | --- |
+| `true` (default) | omitted | All contributed, authorized labels |
+| either | `[docs, notes]` | Only those labels, if available |
+| `false` | omitted | None |
+| either | `[]` | None |
+
+The same selection applies to ready, cached listings and direct `info`, `load`
+and `read`. `mcp_catalog` controls **when**, not which servers: `ready` warms
+metadata after mounts; `lazy` defers it. Neither mode performs background or
+per-turn scans. With an unchanged lease, warm list/search makes zero MCP calls;
+stale metadata is refreshed on the next catalog access. Use `refresh=true`
+with list/search to bypass the cache. The earliest page expiry wins (at most
+60 seconds from the request, `ttlMs: 0` means no reuse). Public and private rows
+are both session-only; a provider/lease change invalidates the old rows and
+held manifests. Inspect `remote_errors` for incomplete listings.
+
+**Connection-owner contract.** Register one callback per provider, under a
+unique owner name. The callback returns a live Python object in this session,
+not a serialized registry or a list of server definitions:
+
+```python
+# During the trusted MCP connection owner's mount:
+coordinator.register_contributor("mcp.skills.providers", "my-mcp-owner", lambda: provider)
+
+# The consumer uses Core's contribution API; these are local handle lookups.
+for provider in await coordinator.collect_contributions("mcp.skills.providers"):
+    for label in provider.servers():  # only live, authorized, negotiated connections
+        lease = provider.bind(label)  # same object while access is unchanged
+```
+
+`await lease.list_page(cursor)`, `await lease.get(uri)` and `await lease.read(uri)`
+use the existing connection for `skills/list`, `skills/get` and `resources/read`,
+returning complete MCP result dictionaries. Registration, collection, `servers()`
+and `bind()` must not perform I/O. The owner controls negotiation, transport,
+source trust and credentials. It must revoke old leases (including in-flight
+calls) on disconnect, principal or authorization changes. The old `mcp.skills`
+capability is also accepted; exposing the same provider both ways is safe.
+If different providers claim the same label it is ambiguous: neither is used.
+
+Address each skill by **both** `remote_server` (connection label) and `remote_uri`.
+Names are display labels: `skill_name="review"` always follows local/overlay
+rules. Remote rows are untrusted tool results, not system-prompt entries,
+slash commands, hooks, or local directories.
+
+For example, a dedicated read-only host can use the supplied dispatch gate.
+`tool` below is its trusted, mounted `SkillsTool`; `coordinator.approval_system`
+is the host's ordinary user approval UI.
+
+```python
+from amplifier_module_tool_skills.remote_skills import ReadOnlyRemoteSkillGate
+
+gate = ReadOnlyRemoteSkillGate("docs")  # host-chosen origin for this conversation
+coordinator.register_capability("skills.remote_scope", gate)
+
+# This must be the ONLY route for tool calls throughout the conversation.
+async def dispatch(tool_name, arguments):
+    return await gate.dispatch(tool, tool_name, arguments)
+
+await dispatch("load_skill", {"search": "review"})  # metadata only; no file reads
+origin = {"remote_server": "docs", "remote_uri": "skill://review/SKILL.md"}
+await dispatch("load_skill", {**origin, "remote_action": "info"})
+await dispatch("load_skill", {**origin, "remote_action": "load"})  # approval before read
+await dispatch("load_skill", {**origin, "remote_action": "read", "remote_path": "refs/checklist.md"})
+```
+
+`info` and `load` use `skills/get` directly; an unlisted URI works too. `read`
+uses the **held connection and manifest** for an approved load. Paths are
+relative to the skill root, not URLs or local paths. Text is returned as
+`content` and non-UTF-8 bytes as a base64 `blob`, both tagged with their origin.
+A nested `SKILL.md` read as a companion is ordinary supporting content. To
+activate it, call `load` with its own URI and obtain fresh approval.
+
+**Approval and integrity.** Every load requests a fresh decision through
+`coordinator.approval_system` (default: deny). An embedding host can instead
+register an async `skills.remote_approval(request) -> bool` capability. Only
+literal `True` approves. The request includes the origin pair, `action`,
+`resource_uri`, `frontmatter`, the full sorted `resources` (URI, byte size and
+digest), `manifest_sha256`, and `other_origins_in_context`. The host must
+obtain the user's consent to that exact request. Tool arguments cannot
+override consent. After loading skills from multiple servers, a companion read
+requires per-call approval naming its destination and the other origins.
+
+`load_skill` checks raw byte size and SHA-256 on each read and compares **all**
+parsed `SKILL.md` frontmatter with the manifest entry before returning the body.
+Manifests support **512 files including `SKILL.md` and 16 MiB of raw bytes in
+total**, inclusive (not 16 MiB of JSON or base64). The URI scheme is not a sign
+of trust: `github://...` and `file:///...` also go only to the selected MCP server.
+Unsafe or ambiguous paths, duplicate resource URIs, dynamic manifests and local
+execution fields such as `hooks` and `context: fork` are rejected. Standard
+`allowed-tools` text is preserved for comparison but never grants permissions. Shell and argument
+macros in the body are just text. Nothing is executed or materialized. A
+changed entry, verification failure or reconnect requires loading and approving
+again; the tool never silently fetches a replacement. Catalogs are bounded to
+32 servers, 16 pages per server and 256 entries per call, with an 8 MiB
+budget for resource URI/digest metadata. URI paths must be canonical and
+bounded (4,096 characters; up to 64 segments per root or relative path).
+Sources are tried sequentially, sharing an eight-second listing deadline
+(two seconds maximum per page). Slow or large catalogs can be incomplete; a
+missing row is not proof of absence. A known URI can still be addressed directly.
+An interrupted or over-budget source refresh revokes its held approvals. At most
+64 active manifests and 32 acting origins are retained. In addition to path limits,
+the bounded YAML/JSON parser limits frontmatter to 64 Ki characters, 4,096 nodes
+and depth 32; it rejects aliases and ambiguous keys. These implementation policies
+can exclude otherwise valid skills; they are not MCP limits.
+
+**Host enforcement is mandatory and independent of consent.** Without a callable
+`skills.remote_scope` capability, a session can discover metadata but cannot load
+remote bytes, even with Full access or affirmative user consent. The loader
+looks up the capability before asking for consent, then calls
+`await scope(request)` before each resource read, after any required consent.
+Only literal `True` admits the read. Neither callback is a model argument.
+Digests prove consistency, not trust.
+
+The scope handler must enforce the acting window: prevent implicit code
+execution (including shell, delegation and scripts) and cross-origin resource
+reads through **any** model-accessible route. Its restrictions must remain in
+force while the remote content can reach a model, including concurrent
+dispatch, context inheritance, restored sessions and replay. Never implement
+this callback as an unconditional `True` in a general-purpose host.
+
+The gate above is the conservative option for an embedding that can make it
+the sole dispatcher: it only permits remote `load_skill` operations for its
+fixed server. It has no local skill load, source registration, generic MCP
+read or fallback tool. A direct call bypassing `gate.dispatch` cannot use the
+gate as its admission callback. Bind the same restricted profile and trusted
+connection identity on restore, before replaying any content; if this is not
+possible, refuse restore or discard the remote context. Do not transfer these
+messages into an unrestricted session. Hosts without such enforcement should
+leave `skills.remote_scope` unset.
+
 ### Usage in Bundles
 
 To add the behavior to an existing complete host, add this entry to that host's
