@@ -64,12 +64,18 @@ def _segment(segment: str) -> str:
 
 def skill_root(uri: Any) -> tuple[str, str]:
     _check(isinstance(uri, str) and 0 < len(uri) <= MAX_URI, "Invalid skill URI.")
-    # URI authorities are opaque: never fetch, dereference, or resolve DNS.
-    parts = re.fullmatch(r"[A-Za-z][A-Za-z0-9+.-]*://([^?#]+)/SKILL\.md", uri)
+    # Preserve the exact wire spelling. Native schemes may use an empty
+    # authority (file:///...) or a path without an authority (scheme:/...).
+    # These are MCP resource identifiers; never resolve them on this host.
+    parts = re.fullmatch(r"([A-Za-z][A-Za-z0-9+.-]*):(/*)([^/?#][^?#]*)/SKILL\.md", uri)
     _check(parts is not None, "Expected a hierarchical skill URI ending in /SKILL.md.")
     assert parts is not None
-    _check(parts[1].count("/") < MAX_PATH_SEGMENTS, "Skill root exceeds path depth limit.")
-    segments = [_segment(part) for part in parts[1].split("/")]
+    scheme, slashes, path = parts.groups()
+    _check(
+        len(slashes) <= 3 and (scheme.lower() != "skill" or slashes == "//"), "Invalid skill URI."
+    )
+    _check(path.count("/") < MAX_PATH_SEGMENTS, "Skill root exceeds path depth limit.")
+    segments = [_segment(part) for part in path.split("/")]
     return uri.removesuffix("/SKILL.md"), segments[-1]
 
 
@@ -167,16 +173,36 @@ def parse_entry(value: Any, expected_uri: str | None = None) -> Entry:
     fields = _canonical_fields(fm)
     name, description = fm.get("name"), fm.get("description")
     _check(
-        name == directory_name
+        isinstance(name, str)
+        and name == directory_name
         and len(name) <= 64
-        and re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name) is not None
+        and name == name.lower()
+        and all(part.isalnum() for part in name.split("-"))
         and isinstance(description, str)
         and 0 < len(description) <= 1024
         and bool(description.strip()),
         "Invalid skill name, directory name, or description.",
     )
+    metadata = fm.get("metadata", {})
     _check(
-        not any(k.replace("_", "-").lower() in _LOCAL_FIELDS for k in fm),
+        isinstance(metadata, dict) and all(isinstance(v, str) for v in metadata.values()),
+        "Agent Skills metadata must map strings to strings.",
+    )
+    if "compatibility" in fm:
+        compatibility = fm["compatibility"]
+        _check(
+            isinstance(compatibility, str) and 1 <= len(compatibility) <= 500,
+            "Invalid Agent Skills compatibility text.",
+        )
+    _check(
+        # The Agent Skills allowed-tools string is metadata, never a grant. Keep
+        # it for exact comparison; this path returns only the verified Markdown
+        # body and never passes the field to local invocation machinery.
+        not any(
+            k.replace("_", "-").lower() in _LOCAL_FIELDS
+            for k in fm
+            if not (k == "allowed-tools" and isinstance(fm[k], str))
+        ),
         "Remote skill requests unsupported execution, permissions, or local invocation settings.",
     )
     resources = value.get("resources")

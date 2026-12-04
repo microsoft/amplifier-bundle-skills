@@ -330,8 +330,18 @@ class RemoteSkills:
                         share = (deadline - monotonic()) / (len(live) - i)
                         if share <= 0:
                             raise RemoteError("Catalog refresh deadline exceeded.")
-                        async with asyncio.timeout(share):
-                            page_set, rejected = await self._list_pages(server, lease, budget)
+                        try:
+                            async with asyncio.timeout(share):
+                                page_set, rejected = await self._list_pages(server, lease, budget)
+                        except (Exception, asyncio.CancelledError):
+                            # A received but unprocessed page may already advertise a
+                            # different manifest. Never retain grants on an uncertain
+                            # refresh. Absence from a *successful* partial list, on
+                            # the other hand, says nothing about an unlisted skill.
+                            for key in list(self._held):
+                                if key[0] == server:
+                                    del self._held[key]
+                            raise
                         snapshots[server] = page_set
                         if rejected:
                             errors.append({"remote_server": server, "rejected_entries": rejected})
@@ -448,7 +458,7 @@ class RemoteSkills:
                             value = complete(await lease.binding.get(uri)).get("skill")
                         await self._check_lease(server, lease)
                         entry = self._observe(server, value, uri)
-                    except Exception:
+                    except (Exception, asyncio.CancelledError):
                         self._held.pop(key, None)
                         raise
                     if action == "info":

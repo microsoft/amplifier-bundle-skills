@@ -594,7 +594,8 @@ async def test_matching_full_json_frontmatter_is_loadable_without_losing_metadat
         "description": "Review a sample document.",
         "license": "MIT",
         "version": "1.0",
-        "metadata": {"nested": [None, False, True, 1, 1.5, {"label": "résumé"}]},
+        "metadata": {"label": "résumé"},
+        "x-nested": [None, False, True, 1, 1.5, {"label": "résumé"}],
         "x-reference": {"enabled": True},
     }
     tool, _, approval, _ = consumer(MemoryProvider(docs=MemoryServer(frontmatter=frontmatter)))
@@ -614,6 +615,9 @@ async def test_matching_full_json_frontmatter_is_loadable_without_losing_metadat
         {"name": "review", "description": 1},
         {"name": "review"},
         {"name": "review", "description": "Test only", "metadata": {"nan": float("nan")}},
+        {"name": "review", "description": "Test only", "metadata": {"rating": 1}},
+        {"name": "review", "description": "Test only", "compatibility": ""},
+        {"name": "review", "description": "Test only", "compatibility": "a" * 501},
     ],
 )
 async def test_advertised_frontmatter_must_be_json_object_with_string_identity(frontmatter):
@@ -628,10 +632,10 @@ async def test_advertised_frontmatter_must_be_json_object_with_string_identity(f
     ("advertised", "actual"),
     [
         ({"version": "1"}, {"version": "2"}),
-        ({"metadata": {"flags": [True, {"x": 1}]}}, {"metadata": {"flags": [1, {"x": 1}]}}),
-        ({"metadata": {"x": 1}}, {"metadata": {"x": 1.0}}),
+        ({"x-meta": {"flags": [True, {"x": 1}]}}, {"x-meta": {"flags": [1, {"x": 1}]}}),
+        ({"x-meta": {"x": 1}}, {"x-meta": {"x": 1.0}}),
         ({"license": "MIT"}, {"license": "MIT", "extra": None}),
-        ({"metadata": {"x": None}}, {"metadata": {}}),
+        ({"x-meta": {"x": None}}, {"x-meta": {}}),
     ],
 )
 async def test_entire_frontmatter_must_match_with_json_types_not_python_equality(
@@ -857,17 +861,63 @@ async def test_dynamic_entry_rejected_before_any_read_or_consent():
 async def test_inclusive_protocol_limits_and_alternative_uri_scheme():
     uri = "github://team/project/skills/review/SKILL.md"
     state = MemoryServer(uri=uri)
+    state.pages = {None: complete(skills=[])}
     records = state.entry["resources"]
     for i in range(512 - len(records)):
-        records.append(resource(uri.removesuffix("SKILL.md") + str(i), b""))
-    # These are metadata-only files; a direct load must not read their contents.
-    records[-1]["size"] = (16 << 20) - sum(row["size"] for row in records)
+        file_uri = uri.removesuffix("SKILL.md") + str(i)
+        state.files[file_uri] = b""
+        records.append(resource(file_uri, b""))
+    # The complete manifest is exactly 512 files / 16 MiB, including SKILL.md.
+    blob_uri = uri.removesuffix("SKILL.md") + "assets/icon.bin"
+    state.files[blob_uri] += b"\xff" * ((16 << 20) - sum(map(len, state.files.values())))
+    state.entry["resources"] = [resource(u, data) for u, data in state.files.items()]
     tool, provider, approval, _ = consumer(MemoryProvider(docs=state))
+    assert (await tool.execute({"list": True})).output["remote_skills"] == []
     assert (await tool.execute(remote(uri=uri))).success
     assert calls(provider, "read") == [("read", SERVER, uri)]
-    records[-1]["size"] += 1
+    result = await tool.execute(remote("read", uri=uri, remote_path="assets/icon.bin"))
+    assert result.success and result.output["resource_uri"] == blob_uri
+    assert base64.b64decode(result.output["blob"], validate=True) == state.files[blob_uri]
+    assert calls(provider, "read") == [("read", SERVER, uri), ("read", SERVER, blob_uri)]
+    state.entry["resources"][-1]["size"] += 1
     failed(await tool.execute(remote(uri=uri)))
     assert len(approval.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "root", ["github://docs/skills", "file:///skills", "docs:/skills", "docs:skills"]
+)
+async def test_unlisted_unicode_name_and_allowed_tools_are_data_not_permissions(root):
+    uri = root + "/r%C3%A9sum%C3%A9/SKILL.md"
+    fields = {"name": "résumé", "description": "Résumé review", "allowed-tools": "Edit"}
+    state = MemoryServer(uri=uri, frontmatter=fields)
+    gate = ReadOnlyRemoteSkillGate(SERVER)
+    tool, provider, approval, _ = consumer(MemoryProvider(docs=state), scope=gate)
+    info = await gate.dispatch(tool, "load_skill", remote("info", uri))
+    assert info.success and info.output["frontmatter"] == fields
+    no_reads(provider, approval)
+    result = await gate.dispatch(tool, "load_skill", remote("load", uri))
+    assert result.success and result.output["content"] == BODY
+    assert len(approval.calls) == 1 and result.output["remote_server"] == SERVER
+    assert "allowed-tools" not in result.output
+    failed(await gate.dispatch(tool, "Edit", {}))
+
+
+@pytest.mark.parametrize("cap", ["MAX_ENTRIES", "MAX_CATALOG_MANIFEST_BYTES"])
+async def test_incomplete_refresh_requires_fresh_consent_for_that_origin(monkeypatch, cap):
+    import amplifier_module_tool_skills.remote_skills as module
+
+    state = MemoryServer()
+    tool, provider, approval, _ = consumer(MemoryProvider(docs=state))
+    assert (await tool.execute(remote())).success
+    state.entry["resources"].append(resource(ROOT + "/notes.txt", b""))
+    monkeypatch.setattr(module, cap, 1 if cap.endswith("BYTES") else 0)
+    catalog_failed(await tool.execute({"list": True, "refresh": True}))
+    failed(await tool.execute(remote("read", remote_path="assets/icon.bin")))
+    assert calls(provider, "read") == [("read", SERVER, URI)]
+    # Catalog limits do not block a direct get and explicit new approval.
+    assert (await tool.execute(remote())).success
+    assert len(approval.calls) == 2
 
 
 async def test_host_removing_scope_while_it_admits_blocks_the_wire_read():

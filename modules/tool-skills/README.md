@@ -334,9 +334,21 @@ When a trusted connection owner contributes an already connected server that
 negotiated the [MCP Skills extension](https://modelcontextprotocol.io/extensions/skills/overview),
 `load_skill(list=true)` and `load_skill(search="review")` include `remote_skills`.
 No additional server definition is needed. The plain released `tool-mcp`
-does **not** supply this contributor; with no provider the tool returns its
+does **not** supply this contributor; the [paired `tool-mcp` draft](https://github.com/microsoft/amplifier-module-tool-mcp/pull/21)
+supplies the connection, not a Skills server. With no provider the tool returns its
 ordinary local results. Discovery does not open connections, probe URLs from
 project files, or authenticate on the user's behalf.
+
+**Support profile (2026-12-03).** [SEP-2640](https://modelcontextprotocol.io/seps/2640-skills-extension)
+is Final; the [released Skills specification](https://github.com/modelcontextprotocol/ext-skills/blob/c040fe23ec084fbb540390f994a50c8c75e72f7b/specification/beta/skills.mdx)
+is Beta (`v0.1.0`, base MCP `2026-07-28`). This is a static-manifest consumer,
+not general host or SDK conformance. It uses `skills/list`, `skills/get` and
+`resources/read`; each must return `resultType: "complete"`, a nonnegative integer
+`ttlMs`, and `cacheScope: "private"` or `"public"`. It never invokes optional
+`resources/directory/read` and declines `"dynamic"` rather than approving
+unverifiable content. Neither content nor approvals are persisted on disk.
+Run `python -m pytest -q tests/test_remote_skills.py tests/test_mcp_contributions.py`
+from `modules/tool-skills`; the paired draft documents the real-transport checks.
 
 **Choosing servers.** These are `tool-skills` module settings (not `load_skill`
 arguments). Leave all three out for the default: at session ready, list metadata
@@ -435,9 +447,12 @@ requires per-call approval naming its destination and the other origins.
 
 `load_skill` checks raw byte size and SHA-256 on each read and compares **all**
 parsed `SKILL.md` frontmatter with the manifest entry before returning the body.
-Manifests support up to 512 files and 16 MiB total. Unsafe or ambiguous paths,
-duplicate resource URIs, dynamic manifests and local execution fields such as
-`hooks`, `context: fork` and `allowed-tools` are rejected. Shell and argument
+Manifests support **512 files including `SKILL.md` and 16 MiB of raw bytes in
+total**, inclusive (not 16 MiB of JSON or base64). The URI scheme is not a sign
+of trust: `github://...` and `file:///...` also go only to the selected MCP server.
+Unsafe or ambiguous paths, duplicate resource URIs, dynamic manifests and local
+execution fields such as `hooks` and `context: fork` are rejected. Standard
+`allowed-tools` text is preserved for comparison but never grants permissions. Shell and argument
 macros in the body are just text. Nothing is executed or materialized. A
 changed entry, verification failure or reconnect requires loading and approving
 again; the tool never silently fetches a replacement. Catalogs are bounded to
@@ -447,6 +462,11 @@ bounded (4,096 characters; up to 64 segments per root or relative path).
 Sources are tried sequentially, sharing an eight-second listing deadline
 (two seconds maximum per page). Slow or large catalogs can be incomplete; a
 missing row is not proof of absence. A known URI can still be addressed directly.
+An interrupted or over-budget source refresh revokes its held approvals. At most
+64 active manifests and 32 acting origins are retained. In addition to path limits,
+the bounded YAML/JSON parser limits frontmatter to 64 Ki characters, 4,096 nodes
+and depth 32; it rejects aliases and ambiguous keys. These implementation policies
+can exclude otherwise valid skills; they are not MCP limits.
 
 **Host enforcement is mandatory and independent of consent.** Without a callable
 `skills.remote_scope` capability, a session can discover metadata but cannot load
