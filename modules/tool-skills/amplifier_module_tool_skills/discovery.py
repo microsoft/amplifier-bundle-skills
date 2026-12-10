@@ -59,7 +59,7 @@ class SkillMetadata:
 
     name: str
     description: str
-    path: Path | None  # None for host-backed text resources (no local directory)
+    path: Path
     source: str  # Which directory/source this came from
     version: str | None = None
     license: str | None = None
@@ -82,7 +82,6 @@ class SkillMetadata:
     auto_load: bool = False  # Emit skill:loaded at mount time (for hook-bearing skills)
     argument_hint: str | None = None  # Display hint for user-invocable command arguments
     completion_spec: dict[str, Any] | None = None  # Parsed amplifier.completions sidecar
-    mcp_source: dict[str, str] | None = None  # Exact host-injected text source binding
 
 
 def _parse_argument_hint(frontmatter: dict[str, Any], skill_path: Path) -> str | None:

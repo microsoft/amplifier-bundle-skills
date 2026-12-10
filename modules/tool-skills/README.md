@@ -136,7 +136,7 @@ git clone https://github.com/anthropics/skills ~/community-skills
 
 ## Configuration
 
-### Ordered sources and optional MCP text resources
+### Ordered sources
 
 Configured sources are evaluated in their authored order, **first name wins**,
 including interleaved local paths, Git URLs and `@namespace:path` references.
@@ -145,50 +145,6 @@ not lower its priority. Hook auto-loading waits for deferred sources to settle,
 so a provisional lower-priority skill cannot activate hooks. Explicit sources
 that fail do not silently enable default directories. Defaults apply when no
 sources are configured.
-
-Embedding hosts may optionally provide text-only skills over an **existing,
-authorized MCP connection**. This is an adapter over ordinary resource reads,
-not a SkillsOverMCP wire extension. **Unified does not activate this capability
-yet**; cross-process source admission and child propagation are separate host
-work. There is no independent MCP client, credential store, connection discovery,
-approval workflow or file materialization in this module.
-
-An explicit source entry in `tools[].config.skills` binds the connection identity,
-exact resource URI and SHA-256 of the resource's UTF-8 text:
-
-```yaml
-skills:
-  - .amplifier/skills
-  - type: mcp
-    server: existing-authorized-connection-id
-    uri: skills://team/reference
-    sha256: "<64 lowercase hex characters of the complete UTF-8 SKILL.md>"
-```
-
-The host registers a `skills.mcp_source` coordinator capability before the first
-provider request or `load_skill` call. Its interface is
-`async read_skill(server: str, uri: str) -> str`. The host must enforce its
-current connection/account/source permissions on **every read**, return exactly
-one matching text resource (no blobs or different-URI responses), and bound its
-transport response. Missing capability, read failure, changed digest or invalid
-content produces an explicit diagnostic; no connection or fallback is invented.
-Discovery is one-shot per mount. Loads read again and recheck the digest; a failed
-load never returns cached content. Catalog metadata is a discovery snapshot, not
-a live authorization assertion.
-
-The shared loader bounds text to 256 KiB and a read to 30 seconds, validates
-required `name`/`description`, and retains the source binding in info/load results.
-Optional frontmatter is limited to `version`, `license`, `compatibility`,
-string-pair `metadata`, `user-invocable`, and `disable-model-invocation`.
-Forks, hooks, auto-load, tool/model selection, completion sidecars and unknown
-frontmatter fields are rejected. Shell preprocessing and `${SKILL_DIR}` are
-rejected. Bodies are returned as literal text: no argument substitution,
-recursive includes, nested skill semantics or companion-file loading.
-`path`/`skill_directory` are `null`, `trusted` is false, and no load hook or child
-is started. Hosts consuming metadata must support the absent filesystem path.
-Text is not a sandbox or an execution grant; ordinary host permissions still
-govern any later tool use. Configuration authoring supplies the expected digest;
-the loader never learns or approves a changed digest automatically.
 
 ### Global Configuration (Recommended)
 
