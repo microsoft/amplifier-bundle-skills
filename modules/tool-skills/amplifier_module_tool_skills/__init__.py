@@ -6,9 +6,11 @@ Supports local directories and git URL sources for skills.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import logging
 from collections.abc import Callable, Coroutine
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -28,6 +30,11 @@ from amplifier_module_tool_skills.discovery import (
     get_default_skills_dirs,
     parse_skill_frontmatter,
 )
+from amplifier_module_tool_skills.mcp_sources import (
+    MCP_SOURCE_CAPABILITY,
+    read_mcp_skill,
+    validate_mcp_source,
+)
 from amplifier_module_tool_skills.model_resolver import resolve_skill_model
 from amplifier_module_tool_skills.preprocessing import preprocess
 from amplifier_module_tool_skills.sources import (
@@ -41,6 +48,24 @@ if TYPE_CHECKING:
     from amplifier_core import ModuleCoordinator
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class _SourceSlot:
+    """Keep a configured source's position even when its resolver arrives late."""
+
+    source: str | dict[str, str]
+    path: Path | None = None
+    skills: dict[str, SkillMetadata] = field(default_factory=dict)
+
+    def discover(self) -> None:
+        if self.path is None:
+            return
+        self.skills = discover_skills(self.path)
+        if isinstance(self.source, str) and is_remote_source(self.source):
+            for metadata in self.skills.values():
+                metadata.source = self.source
+                metadata.trusted = False
 
 
 def _detect_fork_session(coordinator: "ModuleCoordinator") -> bool:
@@ -71,6 +96,7 @@ async def _resolve_skill_sources(
     config: dict[str, Any],
     coordinator: "ModuleCoordinator",
     source_origins: dict[Path, str] | None = None,
+    source_slots: list[_SourceSlot] | None = None,
 ) -> tuple[list[Path], list[str]]:
     """Resolve skill sources from config, handling local paths, git URLs, and @-mentions.
 
@@ -99,7 +125,7 @@ async def _resolve_skill_sources(
     Returns:
         Tuple of (resolved local directory paths, pending @-mention sources).
     """
-    sources: list[str] = []
+    sources: list[str | dict[str, str]] = []
 
     # 1. Check 'skills' config (new format - supports git URLs)
     if "skills" in config:
@@ -139,69 +165,55 @@ async def _resolve_skill_sources(
     # 5. Fall back to defaults if no sources configured
     if not sources:
         logger.debug("No skill sources configured, using defaults")
-        return get_default_skills_dirs(), []
+        sources = [str(path) for path in get_default_skills_dirs()]
 
-    # Partition @namespace:path sources — these resolve via the
-    # mention_resolver capability, not the filesystem/git logic below.
-    # Pre-fix, they fell into the local-path branch, failed Path.exists(),
-    # and were silently dropped: the doc-promised "@mybundle:skills" form
-    # never worked from config.
-    mention_sources = [s for s in sources if isinstance(s, str) and s.startswith("@")]
-    sources = [s for s in sources if not (isinstance(s, str) and s.startswith("@"))]
+    slots = source_slots if source_slots is not None else []
+    for source in sources:
+        if isinstance(source, dict):
+            source = validate_mcp_source(source)
+        elif not isinstance(source, str) or not source:
+            raise ValueError("Skill sources must be paths, URLs, @mentions or MCP source mappings")
+        slots.append(_SourceSlot(source))
 
-    mention_dirs: list[Path] = []
-    pending_mentions: list[str] = []
-    if mention_sources:
-        resolver = (
-            coordinator.get_capability("mention_resolver") if coordinator else None
-        )
-        for source in mention_sources:
-            if resolver is None:
-                # Normal production case: resolver is registered after
-                # mounts run. Defer to first provider:request (see mount()).
-                pending_mentions.append(source)
-                continue
-            # Resolver already available (embedding hosts, tests): resolve
-            # eagerly so the skills are present from mount.
-            try:
-                resolved_mention = resolver.resolve(source)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Failed to resolve skill source %r: %s", source, exc)
-                continue
-            if resolved_mention is not None and Path(resolved_mention).exists():
-                mention_dirs.append(Path(resolved_mention))
-            else:
-                logger.warning(
-                    "Skill source %r did not resolve to an existing path; "
-                    "these skills will not be available",
-                    source,
-                )
-
-    # Check if any sources are remote (need async resolution)
-    has_remote = any(is_remote_source(s) for s in sources)
-
-    if has_remote:
-        # Resolve all sources (handles both local and remote)
-        logger.info(f"Resolving {len(sources)} skill sources (includes remote)")
-        cache_dir = configured_skills_cache_dir(config)
-        cache_options = {"cache_dir": cache_dir} if cache_dir is not None else {}
-        resolved = await resolve_skill_sources(
-            sources, source_origins=source_origins, **cache_options
+    # Resolve local/git selectors in bulk (retains clone deduplication), then
+    # put each result back in its ORIGINAL slot, not after the other types.
+    filesystem = [s for s in sources if isinstance(s, str) and not s.startswith("@")]
+    paths: dict[str, Path] = {}
+    cache_dir = configured_skills_cache_dir(config)
+    cache_options = {"cache_dir": cache_dir} if cache_dir is not None else {}
+    if any(is_remote_source(s) for s in filesystem):
+        await resolve_skill_sources(
+            filesystem, source_origins=source_origins, source_paths=paths, **cache_options
         )
     else:
-        # All local - just expand paths
-        resolved = []
-        for source in sources:
+        for source in filesystem:
             path = Path(source).expanduser().resolve()
             if path.exists():
-                resolved.append(path)
-            else:
-                logger.debug(f"Local skill source does not exist: {path}")
+                paths[source] = path
 
-    resolved.extend(mention_dirs)
-    if resolved or pending_mentions or has_remote:
-        return resolved, pending_mentions
-    return get_default_skills_dirs(), []
+    resolver = coordinator.get_capability("mention_resolver") if coordinator else None
+    pending_mentions: list[str] = []
+    for slot in slots:
+        source = slot.source
+        if isinstance(source, dict):
+            # Host bridge may be mounted after tools, like the mention resolver.
+            # Explicit MCP resources are read at first provider request/use.
+            continue
+        if source.startswith("@"):
+            if resolver is None:
+                pending_mentions.append(source)
+                continue
+            try:
+                resolved_mention = resolver.resolve(source)
+                if resolved_mention is None or not Path(resolved_mention).exists():
+                    raise ValueError("did not resolve to an existing path")
+                slot.path = Path(resolved_mention)
+            except Exception as exc:
+                logger.warning("Failed to resolve skill source %r: %s", source, exc)
+        else:
+            slot.path = paths.get(source)
+    # Explicit failed sources never silently enable unconfigured defaults.
+    return [slot.path for slot in slots if slot.path is not None], pending_mentions
 
 
 async def mount(
@@ -246,17 +258,18 @@ async def mount(
 
     # Resolve skill sources (handles local paths, git URLs, and @-mentions)
     source_origins: dict[Path, str] = {}
-    resolved_dirs, pending_mentions = await _resolve_skill_sources(
-        config, coordinator, source_origins
+    source_slots: list[_SourceSlot] = []
+    _, pending_mentions = await _resolve_skill_sources(
+        config, coordinator, source_origins, source_slots
     )
 
-    tool = SkillsTool(config, coordinator, resolved_dirs)
-    for metadata in tool.skills.values():
-        origin = source_origins.get(Path(metadata.source).resolve())
-        if origin is not None and is_remote_source(origin):
-            metadata.source = origin
-            metadata.trusted = False
+    tool = SkillsTool(config, coordinator, [])
+    tool._source_slots = source_slots
+    for slot in source_slots:
+        slot.discover()
+    tool._merge_source_slots()
     tool._pending_mention_sources = pending_mentions
+    tool._pending_mcp_sources = any(isinstance(slot.source, dict) for slot in source_slots)
 
     # Detect whether this session is a forked-skill child session. See the
     # _detect_fork_session helper docstring for why the marker lives in
@@ -285,12 +298,12 @@ async def mount(
     # Priority 10 < the visibility hook's default 20, so on the same first
     # request the merged skills are already visible in the injected index.
     _unregister_mention_holder: list[Any] = []
-    if tool._pending_mention_sources:
+    if tool._pending_mention_sources or tool._pending_mcp_sources:
 
         async def _resolve_mention_sources_once(
             event: str, data: dict[str, Any]
         ) -> HookResult:
-            await tool.resolve_pending_mention_sources()
+            await tool.resolve_pending_sources()
             # One-shot: unregister after the first firing (best-effort; the
             # handler is also a no-op on subsequent calls once pending is empty).
             if _unregister_mention_holder and callable(_unregister_mention_holder[0]):
@@ -356,33 +369,10 @@ async def mount(
         },
     )
 
-    # Auto-load skills that request it (e.g., skills with embedded hooks).
-    # Only skills with BOTH auto_load: true AND hooks in frontmatter are auto-loaded.
-    # Skills with auto_load but no hooks don't need auto-loading since their content
-    # would just be injected into context, which is the agent's job via load_skill().
-    for name, metadata in tool.skills.items():
-        if getattr(metadata, "auto_load", False) and metadata.hooks:
-            body = extract_skill_body(metadata.path)
-            if body:
-                tool.loaded_skills.add(name)
-                await coordinator.hooks.emit(
-                    "skill:loaded",
-                    {
-                        "skill_name": name,
-                        "source": metadata.source,
-                        "content_length": len(body),
-                        "version": metadata.version,
-                        "skill_directory": str(metadata.path.parent),
-                        "hooks": metadata.hooks,
-                        "context": metadata.context,
-                        "allowed_tools": metadata.allowed_tools,
-                        "disable_model_invocation": metadata.disable_model_invocation,
-                        "user_invocable": metadata.user_invocable,
-                        "slash_command": name,
-                        "auto_loaded": True,
-                    },
-                )
-                logger.info(f"Auto-loaded skill '{name}' (has embedded hooks)")
+    # Never activate a provisional lower-priority winner before deferred
+    # sources resolve. The final catalog auto-loads on first request/use.
+    if not tool._pending_mention_sources and not tool._pending_mcp_sources:
+        await tool._auto_load_skills()
 
     # Return cleanup function that emits skill:unloaded for each loaded skill
     async def cleanup() -> None:
@@ -400,6 +390,9 @@ async def mount(
                 )
                 logger.debug(f"Emitted skill:unloaded for {skill_name}")
         tool.loaded_skills.clear()
+        if _unregister_mention_holder and callable(_unregister_mention_holder[0]):
+            _unregister_mention_holder[0]()
+            _unregister_mention_holder.clear()
 
         # Unregister the visibility hook to prevent it persisting after cleanup
         if unregister_visibility is not None:
@@ -549,6 +542,10 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
         # mount(); consumed one-shot by resolve_pending_mention_sources() at
         # the first provider:request.
         self._pending_mention_sources: list[str] = []
+        self._pending_mcp_sources = False
+        self._source_resolution_lock = asyncio.Lock()
+        self._source_slots: list[_SourceSlot] = []
+        self.source_errors: list[dict[str, str]] = []
 
         # Use pre-resolved dirs if provided, otherwise discover from config or defaults
         if resolved_dirs is not None:
@@ -707,24 +704,105 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
         path = Path(source).expanduser().resolve()
         return path if path.exists() else None
 
-    async def resolve_pending_mention_sources(self) -> None:
-        """Resolve deferred @namespace:path config sources and merge their skills.
+    def _merge_source_slots(self) -> None:
+        """Rebuild in-place so discovery/visibility retain their shared catalog."""
+        merged: dict[str, SkillMetadata] = {}
+        for slot in self._source_slots:
+            for name, metadata in slot.skills.items():
+                merged.setdefault(name, metadata)
+        self.skills.clear()
+        self.skills.update(merged)
+        self.skills_dirs[:] = [s.path for s in self._source_slots if s.path is not None]
 
-        Called one-shot at the first provider:request (registered by mount()).
-        The mention_resolver capability is registered by the app layer AFTER
-        modules mount, so @-sources from config.skills cannot resolve at mount
-        time; mount() stashes them in _pending_mention_sources and this method
-        resolves them on first use.
+    async def resolve_pending_sources(self) -> None:
+        discovered: list[_SourceSlot] = []
+        async with self._source_resolution_lock:
+            pending = bool(self._pending_mention_sources or self._pending_mcp_sources)
+            mentions = list(self._pending_mention_sources)
+            mcp_pending = self._pending_mcp_sources
+            await self._resolve_pending_sources()
+            if pending:
+                discovered = [
+                    slot for slot in self._source_slots
+                    if slot.skills and (
+                        (isinstance(slot.source, str) and slot.source in mentions)
+                        or (isinstance(slot.source, dict) and mcp_pending)
+                    )
+                ]
+        # Hooks may themselves use load_skill; never emit while holding the
+        # source-resolution lock. Metadata is already committed in-place.
+        for slot in discovered:
+            await self._emit_source_discovered(slot)
+        if pending:
+            await self._auto_load_skills()
 
-        Skills merge with the same first-match-wins, in-place mutation pattern
-        as execute(source=...): existing skills win, and mutating self.skills
-        in place propagates to SkillsVisibilityHook and SkillsDiscovery, which
-        hold references to this same dict.
+    async def _resolve_pending_sources(self) -> None:
+        await self.resolve_pending_mention_sources(emit=False)
+        if not self._pending_mcp_sources:
+            return
+        self._pending_mcp_sources = False
+        reader = self.coordinator.get_capability(MCP_SOURCE_CAPABILITY) if self.coordinator else None
+        for slot in self._source_slots:
+            if not isinstance(slot.source, dict):
+                continue
+            try:
+                metadata, _ = await read_mcp_skill(slot.source, reader)
+                slot.skills = {metadata.name: metadata}
+            except Exception as exc:
+                # Do not reflect arbitrary bridge errors (which may contain
+                # credentials) into model-facing diagnostics or logs.
+                message = str(exc) if isinstance(exc, ValueError) else "Host MCP skill read failed"
+                self.source_errors.append({"source": f"mcp:{slot.source['server']}", "message": message})
+                logger.warning("MCP skill source %s unavailable: %s", slot.source["server"], message)
+        self._merge_source_slots()
 
-        Failures are LOUD: any source that cannot be resolved is reported via
-        logger.warning naming the source (the pre-fix behavior silently
-        dropped @-sources at debug level).
-        """
+    async def _auto_load_skills(self) -> None:
+        """Activate hook-bearing local skills only after source precedence settles."""
+        if not self.coordinator:
+            return
+        for name, metadata in self.skills.items():
+            if (
+                name in self.loaded_skills
+                or not metadata.auto_load
+                or not metadata.hooks
+                or metadata.path is None
+            ):
+                continue
+            body = extract_skill_body(metadata.path)
+            if not body:
+                continue
+            self.loaded_skills.add(name)
+            await self.coordinator.hooks.emit(
+                "skill:loaded",
+                {
+                    "skill_name": name,
+                    "source": metadata.source,
+                    "content_length": len(body),
+                    "version": metadata.version,
+                    "skill_directory": str(metadata.path.parent),
+                    "hooks": metadata.hooks,
+                    "context": metadata.context,
+                    "allowed_tools": metadata.allowed_tools,
+                    "disable_model_invocation": metadata.disable_model_invocation,
+                    "user_invocable": metadata.user_invocable,
+                    "slash_command": name,
+                    "auto_loaded": True,
+                },
+            )
+
+    async def _emit_source_discovered(self, slot: _SourceSlot) -> None:
+        if self.coordinator:
+            await self.coordinator.hooks.emit(
+                "skills:discovered",
+                {
+                    "skill_count": len(slot.skills),
+                    "skill_names": list(slot.skills),
+                    "sources": [str(slot.path) if slot.path is not None else f"mcp:{slot.source['server']}"],
+                },
+            )
+
+    async def resolve_pending_mention_sources(self, *, emit: bool = True) -> None:
+        """Resolve once, preserving the authored position and shared dict identity."""
         pending, self._pending_mention_sources = self._pending_mention_sources, []
         if not pending:
             return
@@ -743,7 +821,10 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
             )
             return
 
-        for source in pending:
+        for slot in self._source_slots:
+            source = slot.source
+            if not isinstance(source, str) or source not in pending:
+                continue
             try:
                 resolved = resolver.resolve(source)
             except Exception as exc:  # noqa: BLE001
@@ -766,34 +847,12 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
                 )
                 continue
 
-            new_skills = discover_skills(resolved_path)
+            slot.path = resolved_path
+            slot.discover()
+            self._merge_source_slots()
 
-            # Merge with first-match-wins: existing skills take priority
-            # (same pattern as execute(source=...)).
-            added = []
-            for name, metadata in new_skills.items():
-                if name not in self.skills:
-                    self.skills[name] = metadata
-                    added.append(name)
-            self.skills_dirs.append(resolved_path)
-
-            logger.info(
-                "Resolved deferred skill source %r -> %s: %d skill(s), %d new",
-                source,
-                resolved_path,
-                len(new_skills),
-                len(added),
-            )
-
-            if self.coordinator:
-                await self.coordinator.hooks.emit(
-                    "skills:discovered",
-                    {
-                        "skill_count": len(new_skills),
-                        "skill_names": list(new_skills.keys()),
-                        "sources": [str(resolved_path)],
-                    },
-                )
+            if emit:
+                await self._emit_source_discovered(slot)
 
     async def execute(self, input: dict[str, Any]) -> ToolResult:
         """
@@ -805,7 +864,8 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
         Returns:
             Tool result with skill content or list
         """
-        # Source registration — resolve, discover, merge
+        await self.resolve_pending_sources()
+        # Source registration is still append-only, below configured sources.
         source_str = input.get("source")
         source_summary = None
         if source_str:
@@ -822,6 +882,9 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
                     metadata.source = source_str
                     metadata.trusted = False
 
+            # Retain dynamic sources across later ordered merges.
+            if self._source_slots:
+                self._source_slots.append(_SourceSlot(source_str, resolved_path, new_skills))
             # Merge with first-match-wins: existing skills take priority
             added = []
             for name, metadata in new_skills.items():
@@ -965,7 +1028,7 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
         if not effective_skills:
             sources = ", ".join(str(d) for d in self.skills_dirs)
             return ToolResult(
-                success=True, output={"message": f"No skills found in {sources}"}
+                success=True, output={"message": f"No skills found in {sources}", "source_errors": self.source_errors}
             )
 
         skills_list = []
@@ -977,7 +1040,7 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
             lines.append(f"**{skill['name']}**: {skill['description']}")
 
         return ToolResult(
-            success=True, output={"message": "\n".join(lines), "skills": skills_list}
+            success=True, output={"message": "\n".join(lines), "skills": skills_list, "source_errors": self.source_errors}
         )
 
     def _search_skills(self, search_term: str) -> ToolResult:
@@ -1031,8 +1094,14 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
             "license": metadata.license,
             "compatibility": metadata.compatibility,
             "allowed_tools": metadata.allowed_tools,
-            "path": str(metadata.path),
+            "path": str(metadata.path) if metadata.path is not None else None,
         }
+        if metadata.mcp_source is not None:
+            info.update({
+                "source": dict(metadata.mcp_source),
+                "trusted": False,
+                "semantics": "text-only; no execution, nested loading or companion files",
+            })
 
         if metadata.metadata:
             info["metadata"] = metadata.metadata
@@ -1073,6 +1142,26 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
             )
 
         metadata = effective_skills[skill_name]
+        if metadata.mcp_source is not None:
+            reader = self.coordinator.get_capability(MCP_SOURCE_CAPABILITY) if self.coordinator else None
+            try:
+                verified, body = await read_mcp_skill(metadata.mcp_source, reader)
+            except Exception as exc:
+                message = str(exc) if isinstance(exc, ValueError) else "Host MCP skill read failed"
+                return ToolResult(success=False, error={"message": message})
+            if verified.name != skill_name:
+                return ToolResult(success=False, error={"message": "MCP skill identity changed"})
+            # No preprocess, spawn, hooks, recursive includes or filesystem path.
+            return ToolResult(success=True, output={
+                "content": f"# {skill_name}\n\n{body}",
+                "skill_name": skill_name,
+                "skill_directory": None,
+                "loaded_from": metadata.source,
+                "source": dict(metadata.mcp_source),
+                "trusted": False,
+                "semantics": "text-only; no execution, nested loading, substitutions or companion files",
+            })
+        assert metadata.path is not None
         body = extract_skill_body(metadata.path)
 
         if not body:

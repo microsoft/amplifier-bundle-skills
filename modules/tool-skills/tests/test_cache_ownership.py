@@ -36,6 +36,7 @@ async def test_startup_and_dynamic_remote_sources_use_same_cache(tmp_path, monke
     async def bulk(sources, **kwargs):
         calls.append(kwargs)
         assert sources == [remote]
+        kwargs["source_paths"][remote] = owned
         return [owned]
 
     async def single(source, **kwargs):
