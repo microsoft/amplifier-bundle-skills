@@ -34,14 +34,14 @@ async def test_source_admission_uses_included_skills_before_any_cache_or_clone(t
     else:
         monkeypatch.delenv("AMPLIFIER_SOURCE_STORE", raising=False)
     observed = []
-    def admit(uri, *, base_path):
-        observed.append((uri, base_path))
+    def admit(uri, *, base_path, purpose):
+        observed.append((uri, base_path, purpose))
         return ResolvedSource(active_path=skills, source_root=root)
     with patch(_CLONE_SEAM, side_effect=AssertionError("No clone permitted")), \
          patch("amplifier_foundation.sources.shared.resolve_shared_source", side_effect=AssertionError("No shared-store resolution permitted")), \
          source_resolution_policy(admit):
         assert await _resolve_remote_source(source, tmp_path / "cache") == skills
-    assert observed == [(source, Path.cwd())]
+    assert observed == [(source, Path.cwd(), "source")]
     assert not (tmp_path / "cache").exists()
 
 
@@ -49,11 +49,15 @@ async def test_source_admission_uses_included_skills_before_any_cache_or_clone(t
 async def test_source_admission_denial_never_falls_back_to_clone(tmp_path):
     pytest.importorskip("amplifier_foundation.sources.policy")
     from amplifier_foundation.sources.policy import SourceResolutionDenied, source_resolution_policy
-    def deny(uri, *, base_path):
+    source = "git+https://github.com/example/missing@main"
+    observed = []
+    def deny(uri, *, base_path, purpose):
+        observed.append((uri, base_path, purpose))
         raise SourceResolutionDenied("Not included")
     with patch(_CLONE_SEAM, side_effect=AssertionError("No clone permitted")), source_resolution_policy(deny):
         with pytest.raises(SourceResolutionDenied, match="Not included"):
-            await _resolve_remote_source("git+https://github.com/example/missing@main", tmp_path / "cache")
+            await _resolve_remote_source(source, tmp_path / "cache")
+    assert observed == [(source, Path.cwd(), "source")]
 
 
 def _compute_cache_path(source: str, cache_dir: Path) -> Path:

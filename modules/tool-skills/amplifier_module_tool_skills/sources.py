@@ -422,6 +422,7 @@ async def resolve_skill_sources(
     cache_dir: Path | None = None,
     *,
     source_origins: dict[Path, str] | None = None,
+    source_paths: dict[str, Path] | None = None,
 ) -> list[Path]:
     """Resolve multiple skill sources to local directory paths.
 
@@ -440,6 +441,8 @@ async def resolve_skill_sources(
         source_origins: Optional output mapping from resolved paths to original
             source strings. Retains remote provenance after cloning; first
             source wins when multiple entries resolve to the same directory.
+        source_paths: Optional per-selector results for callers interleaving
+            other source types without losing configured order.
 
     Returns:
         List of resolved local paths (in priority order).
@@ -509,6 +512,8 @@ async def resolve_skill_sources(
         path = results[i]
         if path is not None:
             resolved_paths.append(path)
+            if source_paths is not None:
+                source_paths[sources[i]] = path
             if source_origins is not None:
                 source_origins.setdefault(path.resolve(), sources[i])
 

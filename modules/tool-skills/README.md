@@ -136,6 +136,295 @@ git clone https://github.com/anthropics/skills ~/community-skills
 
 ## Configuration
 
+### Ordered sources
+
+Configured sources are evaluated in their authored order, **first name wins**,
+including interleaved local paths, Git URLs and `@namespace:path` references.
+Namespace resolution may wait until the first provider request, but that does
+not lower its priority. Hook auto-loading waits for deferred sources to settle,
+so a provisional lower-priority skill cannot activate hooks. Explicit sources
+that fail do not silently enable default directories. Defaults apply when no
+sources are configured.
+
+### Official MCP-distributed skills
+
+An embedding host can compose the official
+[`io.modelcontextprotocol/skills` Beta extension](https://github.com/modelcontextprotocol/ext-skills/blob/c040fe23ec084fbb540390f994a50c8c75e72f7b/specification/beta/skills.mdx)
+through its **existing** MCP connections. Add an explicit source alongside
+filesystem, Git and namespace sources:
+
+```yaml
+tools:
+  - module: tool-skills
+    config:
+      skills:
+        - .amplifier/skills
+        - "@mybundle:skills"
+        - type: mcp
+          server: docs
+```
+
+`server` is the host-assigned connection identity, not the remote server's
+self-reported name. Connection configuration, account authorization, source
+admission and child propagation belong to the host. This module opens no
+connection, imports no MCP client and depends on no particular application.
+It does not register arbitrary MCP sources through the model-facing `source`
+argument.
+
+Explicit list/search requests build metadata from `skills/list` without
+downloading any file. Provider requests and local skill operations never
+enumerate MCP sources. Remote names, URIs, descriptions and diagnostics remain
+untrusted tool-result data; they are not injected into the system prompt or
+the local `SkillsDiscovery` catalog. Automatic visibility supplies only a fixed
+host-authored discovery hint. This also applies after a remote listing.
+Every remote identifier includes both origins:
+`mcp://<percent-encoded-server>/<percent-encoded-full-SKILL.md-URI>`.
+Use the exact identifier from `load_skill(list=true)` or search results.
+Same-named local skills keep their existing precedence; remote names never
+substitute for local names or skills from another server.
+
+```text
+load_skill(server="docs", uri="skill://demo/SKILL.md")
+load_skill(skill_name="<exact remote identifier>", resource="references/help.md")
+load_skill(skill_name="<exact remote identifier>", directory="references")
+load_skill(skill_name="<exact remote identifier>", refresh=true)
+load_skill(list=true, refresh=true)
+```
+
+Direct `server` + `uri` loading calls `skills/get` without catalog enumeration,
+including skills omitted
+from an empty or partial listing. A URI scheme alone never establishes a skill.
+Files are fetched only on load/read. Each read verifies raw-byte length and
+SHA-256; `SKILL.md` additionally verifies the entire parsed frontmatter.
+Companions are restricted to the held complete manifest. Directory listings are
+derived from that manifest, a permitted Beta behavior; no unadvertised
+`resources/directory/read` call or newly listed file can enlarge it.
+
+The implementation accepts the normative 512 resources/16 MiB per-skill limits.
+Dynamic manifests are explicitly unsupported, as the Beta permits. Unsupported
+extensions and malformed entries appear in source diagnostics; other sources
+remain usable, without substituting an ordinary resource reader for Skills.
+Refresh fetches the current manifest and revokes content-bound permissions if
+its resources or frontmatter changed. Integrity failures return no content.
+Digests establish consistency, **not trust in the server**.
+
+MCP results always identify the server and resource URI. They have no
+`skill_directory`: use `load_skill` for companions, not `read_file`. The cache
+is session-private memory, keyed by server, skill URI, manifest binding and file
+URI, and rehashed on every use. No remote bytes are written into filesystem
+skill discovery paths. Disconnect/removal cannot turn cached bytes into local
+skills. Binary companions are returned as verified base64 with origin metadata;
+nested `SKILL.md` files read as companions remain data, never activation.
+When a nested file contains relative references, pass its returned
+`reference_base` as `relative_to` on the next resource read. This resolves the
+reference against that nested directory without activating the nested skill.
+Catalog snapshots are bound to current source authority and connection
+incarnation, and expire at the earliest page TTL. A successful empty/smaller
+refresh replaces listing membership; a failed refresh never publishes partial
+pages or presents the old snapshot as current. Omission and TTL expiry do not
+revoke a directly addressable URI or remove restrictions on already loaded text.
+Known-name inspection revalidates expired metadata through `skills/get`.
+Source/account replacement or disconnect quarantines old metadata and cached
+bytes; old acting scopes remain enforced. Held companion metadata comes from
+the held manifest, not from mutable listing membership.
+
+Resource TTLs expire independently of held manifest integrity. Explicit catalog
+refresh retries unavailable sources. Discovery has a 60-second whole-operation
+deadline, including queued discovery, all sources/pages and identity checks.
+Per-source discovery additionally permits at most 1,024 pages, 1,024 entries and
+64 MiB serialized manifest metadata. These are discovery work limits, not smaller
+resource/content limits; 512-entry catalogs and the 512-resource/16-MiB per-skill
+boundary remain supported. Cancellation starts no automatic retry.
+
+Remote frontmatter is preserved for inspection and equality checks, but hooks,
+shell preprocessing, model/fork selection and `allowed-tools` are not executed
+or treated as permission grants. The host must enforce the Beta's per-skill
+code-execution approval, per-call cross-server resource approval, and fresh
+nested-skill activation consent. Ordinary discovery and safe same-skill reads
+do not acquire an extra approval workflow here.
+
+#### Embedding interface
+
+Before first provider request/use, supply these coordinator capabilities:
+
+* `mcp.skills_clients`: a mapping from selected host server IDs to existing
+  clients/proxies. Each has `skills_supported: bool`,
+  `async skills_list(*, cursor=None)`, `async skills_get(uri)`,
+  `async skills_read_resource(uri)`, and optionally
+  `async skills_directory_read(uri, *, cursor=None)`. Results preserve the
+  official wire dictionaries, including `resultType`, `ttlMs`, `cacheScope`
+  and raw text/blob content. The transport owner supplies mandatory request
+  metadata and negotiates extension/resources capabilities.
+  Every client also supplies current source authority and connection identity:
+  native clients expose nonempty `source_binding`, `session` and
+  `is_connected`; remote proxies provide `async skills_source()` returning
+  nonempty opaque `binding` and `generation` strings after checking the current
+  caller, selection, connection and account. That identity query must not
+  enumerate, reconnect, rebind, or disclose credentials. Missing identity support
+  fails closed, rather than falling back to a server label. Unified implements
+  this query on its existing private Skills bridge.
+* `mcp.skills_policy`: asynchronous `observe(server, entry, binding)`,
+  `activate(server, entry, binding)`,
+  `check(server, skill_uri, binding, resource_uri)`, and
+  `invalidate(server, skill_uri, binding)`. `entry` is the full official manifest;
+  `binding` is `SkillEntry.binding`. Policy methods return `None` on success or
+  raise an actionable `PermissionError`/`ValueError`. A missing policy allows
+  metadata discovery but refuses activation.
+
+`observe` does not prompt; it notices changed content-bound approvals.
+`check` admits reads from an observed manifest, including the initial read before
+activation, and applies current authorization even for cached bytes.
+After byte/frontmatter verification, `activate` establishes acting-window
+execution/resource controls before content can enter model context.
+`invalidate` revokes the old binding. Hosts validate entries and
+bindings against their own connection/account/session records rather than
+trusting a worker-supplied grant. They can reuse `parse_entry`/`SkillEntry.binding`
+from this module rather than implement a second manifest parser.
+
+The acting window cannot end at invocation return or a model-requested unload:
+it lasts at least until the skill leaves model context. Hosts retain all active
+origins, propagate them when context is inherited by a child, and retire them
+only when context removal is known. Retaining the set for the session lifetime
+is the conservative permitted alternative. Cache cleanup does not end that
+window. Native and application-specific bridge enforcement must be qualified
+with their owning modules; fixture loader tests alone do not prove that boundary.
+
+#### Shared acting-window policy and host adapters
+
+`amplifier_module_tool_skills.mcp_policy` supplies `SkillPolicy`, `ToolEffect`
+and async `install_policy`. Native CLI and application hosts use this same
+implementation; they supply connection identity, explicit user consent and
+private session persistence rather than maintain another manifest/grant store.
+
+```python
+policy = SkillPolicy(
+    validate_source=validate_actual_connection_manifest,
+    request_consent=request_explicit_skill_consent,
+    save_state=save_private_session_state,
+    initial_state=trusted_saved_state,
+)
+await install_policy(
+    session.coordinator, policy, classify_concrete_tool,
+    children_enforced=True,
+)
+```
+
+Install in Foundation's `before_initialize(session)` callback for root, resumed
+and spawned sessions. `validate_source(server, entry, binding)` must validate
+the actual selected, connected, host-observed manifest and return an opaque
+configuration/account binding. It is called again before guarded operations;
+model-supplied origin fields cannot mint authority. The callback must retain
+observed historical manifests while their text remains in context, and reject
+removed/rebound connections. No credentials belong in the exported state.
+
+`request_consent(request)` returns literal `True` only following actual user
+approval. The request names `kind` (`execution`, `activation` or `cross_origin`),
+`server`, `uri`, `binding`, `source_binding` and the full `entry`. Execution may
+include `tool_name`; cross-origin reads include `target_server` and
+`resource_uri`. Source admission and ordinary Full access are not this consent.
+Execution approval is reusable for the same whole manifest, not a prompt for
+each command. Nested activation has its own consent; `allowed-tools` is inert.
+After an explicitly approved origin advertises a replacement manifest, discovery
+still does not prompt, but loading the replacement requires fresh activation
+consent before its body is returned. Activation approval does not grant execution.
+Origins that have never received approval retain prompt-free discovery and
+ordinary first loading.
+
+Revoking execution consent is not removing source/resource admission. An unchanged
+same-origin companion may still be read, including from cache, after current
+source/account and held-manifest checks plus raw-byte verification. It cannot
+authorize execution or erase the acting window. A changed/invalid manifest,
+tampered bytes, lost source access and cross-origin requests retain their separate
+invalidation, integrity and permission controls.
+
+The installer preserves existing execution wrappers, guards already-mounted
+tools and intercepts future mounts. It registers `mcp.skills_policy` and
+`mcp.skills_resource_guard`, plus the synchronous host-only
+`mcp.skills_guard_executor(raw_tool) -> raw_tool`. Host registration views that
+retain an earlier mount callable must invoke this guard **before** constructing
+work/media wrappers or capturing the raw executor. It is the same idempotent
+guard used by normal mounts, not a second policy. Repeated calls for the same
+tool preserve its guarded callable; immutable executors fail closed. Wrappers
+must keep their own `execute` assignment local rather than forward it to their
+delegate, and must not replace the guarded raw executor afterward. A callable
+captured before guarding is not retroactively protected.
+`classify_concrete_tool(tool, arguments)` returns
+`ToolEffect("read" | "execute" | "delegate" | "resource", server=..., uri=...)`.
+Classification is trusted host code using the actual tool/operation, never a
+model's claim that a command is unrelated to a skill. Unknown execution routes
+need the execution gate. Safe reads remain usable without execution consent.
+While remote instructions remain in context, ambiguous command attribution
+cannot bypass consent: the host presents a scoped approval or an actionable
+decline, not a silent global tool shutdown.
+If an active origin can no longer be verified, its reusable grants remain revoked.
+An explicit human `source_unverifiable`/`one_operation` decision may authorize one
+guarded execution under the retained text. It is not persisted as a grant and
+does not restore source access, activate replacement content, or permit old
+companion reads. The next execution asks again. Revocation or another authority
+change during that decision refuses the operation. A newly loaded current origin
+has its own grants and may provide its own companions without erasing old text.
+The shared local-fork path additionally checks the current policy immediately
+before each shell-preprocessing command and before child dispatch; classifying
+`load_skill` as a read cannot bypass these internal execution checks. Ordinary
+inline reads remain prompt-free; delegation (including command-free clean forks),
+source fetching/registration and activation of local hooks require the active
+remote origin's execution consent. A model-authored child instruction can relay
+remote instructions even when no parent history is copied. This parent-side
+execution gate does not change a clean child's actual context-transfer witness
+or grant it inherited permissions.
+Local forks also supply producer-owned `session_metadata.context_inherited`,
+always a boolean derived from the actual filtered messages embedded in the
+instruction, not from arguments or requested depth alone. Hosts must consume
+that witness before child initialization and preserve it on resume. An absent
+`parent_messages` spawn argument does not prove that the instruction is clean.
+If a concrete executor is immutable, this installer refuses it rather than
+substituting a registry-only proxy that leaves retained references unguarded.
+A failed future installation disables activation/execution enforcement until
+the host restores a verified adapter; repeating installation is not recovery.
+
+An application with its own concrete dispatch wrapper can instead call
+`policy.guard_tool(name, arguments, effect=...)` immediately before execution,
+then call `bind_enforcement(children_enforced=...)` after its adapter is installed.
+`tool:pre` observation alone is not enforcement. Nested dispatch and later
+mounts must traverse the same boundary. The shared MCP module calls
+`guard_resource(actual_server, uri)` at final wire dispatch; its returned
+synchronous recheck rejects permission changes while awaiting transport/auth.
+Cached disclosures call `check_cached`, since they have no wire dispatch.
+Hosts using policy proxies must expose that method too.
+
+`export_state()` and constructor `initial_state` use the host's trusted private
+store, never model-supplied metadata. `inherit_from(parent)` is called before
+initializing a context-inheriting child and shares live revocation while copying
+its active origins; clean children use a new policy. Related in-process state
+sinks are updated on grants/revocations. Separate processes must use the host's
+authoritative policy bridge, not independent copied stores. The child adapter
+must be present before setting `children_enforced=True`.
+For a cold child/fork without a live authoritative family store, construct with
+`reuse_grants=False`: origins and revocations survive but consent must be fresh.
+A resumed in-process child can `await reconnect_parent(parent)` before installing
+enforcement; this preserves child-added origins and adopts current parent
+authority without importing stale child grants.
+Version-1 snapshots now include additive `approval_origins` pairs to remember
+which origins require renewed approval after a manifest replacement. These are
+not grants. The marker survives revocation and shared/cold-child restoration.
+Older snapshots remain readable: existing grants and revoked identities
+conservatively establish prior approval; a snapshot with neither stays prompt-free.
+Do not downgrade an active policy family to code that drops this consent history.
+
+`authority_revision` is a read-only monotonic value also present in snapshots.
+Hosts can mirror it to their authenticated final-dispatch bridge to reject
+revocation while a transport/account check awaits; it is not a remote credential
+or permission grant. Bind the mirror to the actual worker instance/generation,
+not just a restored integer or a count of persistence callback invocations.
+
+`await grant(server, uri, binding, kind="execution")` requests actual consent;
+it does not accept an `approved=True` shortcut. `await revoke(...)` removes
+grants without discarding context origins or restarting work. Content changes
+revoke earlier grants; old still-active content remains identified and needs
+explicit consent again if execution is requested. Failed persistence prevents
+further guarded execution until verified host state is restored. No execution
+approval causes automatic retry of a previously denied call.
+
 ### Global Configuration (Recommended)
 
 Add to `~/.amplifier/settings.yaml` to make skills available to **all bundles**:
