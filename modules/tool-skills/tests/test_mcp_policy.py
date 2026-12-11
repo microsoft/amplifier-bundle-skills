@@ -136,6 +136,34 @@ async def test_replaced_source_has_distinct_grants_and_current_companion_access(
     assert len(policy.export_state()["grants"]["execution"]) == 1
     request = consent.await_args.args[0]
     assert request["source_unverifiable"] and request["source_binding"] == old["source_binding"]
+    # Restored observed/active scopes are equal records, not identical objects.
+    restored = SkillPolicy(validate_source=source, request_consent=consent,
+                           initial_state=policy.export_state())
+    restored.bind_enforcement(children_enforced=True)
+    recheck = await restored.guard_resource(entry.server, entry.resources[-1].uri)
+    recheck()
+
+
+@pytest.mark.asyncio
+async def test_lost_source_cross_origin_requires_fresh_consent_without_restoring_grants():
+    policy, entry, source, consent, _ = await policy_fixture(consent=False)
+    await activate(policy, entry)
+    source.side_effect = PermissionError("gone")
+    with pytest.raises(PermissionError, match="Cross-origin"):
+        await policy.guard_resource("other", "resource://private")
+    consent.return_value = True
+    for _ in range(2):
+        recheck = await policy.guard_resource("other", "resource://private")
+        recheck()
+    assert consent.await_count == 3
+    assert consent.await_args.args[0]["source_unverifiable"]
+    assert not policy.export_state()["grants"]["execution"]
+    async def revoke(_):
+        await policy.revoke(entry.server, entry.uri, entry.binding)
+        return True
+    consent.side_effect = revoke
+    with pytest.raises(PermissionError, match="changed during"):
+        await policy.guard_resource("other", "resource://private")
 
 
 @pytest.mark.asyncio

@@ -262,10 +262,12 @@ class SkillPolicy:
 
     def _revoke(self, scope: _Scope) -> None:
         authority = self._authority
+        changed = scope.key not in authority.revoked or any(
+            scope.key in keys for keys in authority.grants.values())
         authority.revoked.add(scope.key)
         for keys in authority.grants.values():
             keys.discard(scope.key)
-        authority.revision += 1
+        authority.revision += int(changed)
 
     async def observe(self, server: str, entry: dict[str, Any], binding: str) -> None:
         parsed = parse_entry(server, entry)
@@ -406,6 +408,9 @@ class SkillPolicy:
 
     async def invalidate(self, server: str, skill_uri: str, binding: str) -> None:
         async with self._authority.lock:
+            # An explicit invalidation is itself a new authority decision, even
+            # when a previous source check already removed the same grant.
+            self._authority.revision += 1
             scopes = {scope.key: scope for scope in self._authority.observed.values()}
             for participant in tuple(self._authority.participants):
                 scopes.update(participant._active)
@@ -510,16 +515,33 @@ class SkillPolicy:
         if not self._active:
             return recheck
         self._ready()
+        cross_origins = []
+        for scope in tuple(self._active.values()):
+            if scope.entry.server == server:
+                continue
+            unavailable = False
+            try:
+                await self._current(scope, allow_revoked=True, historical=True)
+            except SourceUnavailable:
+                unavailable = True
+            cross_origins.append((scope, unavailable))
+        # All automatic source-loss revocations settle before any human answer.
+        # No subsequent await may silently absorb a newer authority decision.
+        revision = self._authority.revision
+        for scope, unavailable in cross_origins:
+            if not await self._consent(
+                "cross_origin", scope, target_server=server, resource_uri=uri,
+                source_unverifiable=unavailable, one_operation=True,
+            ):
+                raise PermissionError("Cross-origin MCP resource consent declined")
+            if not unavailable:
+                await self._current(scope, allow_revoked=True, historical=True)
+            if revision != self._authority.revision:
+                raise PermissionError("MCP origins changed during cross-origin consent")
         same_origin_scopes = []
         for scope in tuple(self._active.values()):
             entry = scope.entry
             if entry.server != server:
-                await self._current(scope, allow_revoked=True, historical=True)
-                if not await self._consent("cross_origin", scope, target_server=server, resource_uri=uri):
-                    raise PermissionError("Cross-origin MCP resource consent declined")
-                await self._current(scope, allow_revoked=True, historical=True)
-                if revision != self._authority.revision:
-                    raise PermissionError("MCP origins changed during cross-origin consent")
                 continue
             try:
                 _within(entry.uri, uri)
@@ -540,7 +562,7 @@ class SkillPolicy:
             # disclosure: check/check_cached still require their exact scope.
             current = self._authority.observed
             ordered = sorted(same_origin_scopes, key=lambda s:
-                             current.get((s.entry.server, s.entry.uri)) is not s)
+                             getattr(current.get((s.entry.server, s.entry.uri)), "key", None) != s.key)
             for scope in ordered:
                 if any(resource.uri == uri for resource in scope.entry.resources):
                     await self._current(scope, allow_revoked=True, historical=True)
