@@ -508,6 +508,13 @@ class MCPSkills:
             data, mime = self.cache[key]
             verify_bytes(data, expected)
             if time.monotonic() < self.cache_expiry.get(key, 0):
+                # No transport request will occur, so a host that guards
+                # cross-origin disclosure at final dispatch must check cache
+                # delivery here as well. Legacy embedding contracts can retain
+                # their check() semantics until adopting the shared policy.
+                check_cached = getattr(policy, "check_cached", None)
+                if callable(check_cached):
+                    await check_cached(entry.server, entry.uri, entry.binding, uri)
                 return data, mime
             self.cache.pop(key, None)
             self.cache_expiry.pop(key, None)

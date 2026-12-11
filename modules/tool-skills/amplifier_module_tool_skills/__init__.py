@@ -1322,6 +1322,20 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
             logger.warning(f"Failed to get parent messages for fork: {e}")
             return None
 
+    async def _guard_mcp_local_effect(self, kind: str, arguments: dict[str, Any]) -> None:
+        """Local skills cannot bypass an active remote-skill execution scope."""
+        if self.coordinator is None:
+            return
+        policy = self.coordinator.get_capability("mcp.skills_policy")
+        if policy is None:
+            return
+        from .mcp_policy import ToolEffect
+
+        guard = getattr(policy, "guard_tool", None)
+        if not callable(guard):
+            raise PermissionError("Host MCP policy cannot guard local skill execution")
+        await guard("load_skill." + kind, arguments, effect=ToolEffect(kind))
+
     async def _execute_fork(
         self,
         skill_name: str,
@@ -1358,6 +1372,12 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
         try:
             # _execute_fork() is only called when coordinator is confirmed non-None
             assert self.coordinator is not None
+            await self._guard_mcp_local_effect("delegate", {"skill_name": skill_name})
+
+            async def before_execute(command: str) -> None:
+                await self._guard_mcp_local_effect(
+                    "execute", {"skill_name": skill_name, "command": command}
+                )
 
             # 1. Preprocess body with skill_dir and arguments. Passing
             # `arguments` here is what makes $ARGUMENTS (and positional $0/$1...)
@@ -1370,6 +1390,7 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
                 skill_dir=metadata.path.parent,
                 arguments=arguments,
                 trusted=is_trusted,
+                before_execute=before_execute,
             )
 
             # 1b. Optionally inherit parent-conversation context. By default
@@ -1449,6 +1470,10 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
             # SkillsTool.mount() reads it through _detect_fork_session() and
             # refuses to execute further fork-context skills, preventing
             # infinite recursion. No orchestrator_config marker needed.
+            # Model/parent-context resolution may await. Recheck at the actual
+            # spawn boundary as well; the host still installs inherited policy
+            # before initializing that child.
+            await self._guard_mcp_local_effect("delegate", {"skill_name": skill_name})
             result = await spawn_fn(
                 agent_name="self",
                 instruction=instruction,

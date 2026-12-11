@@ -13,6 +13,7 @@ import logging
 import os
 import re
 import signal
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -129,7 +130,10 @@ def _substitute_user_variables(body: str, arguments: str | None) -> str:
     return body
 
 
-async def _execute_shell_commands(body: str, skill_dir: Path) -> str:
+async def _execute_shell_commands(
+    body: str, skill_dir: Path,
+    before_execute: Callable[[str], Awaitable[None]] | None = None,
+) -> str:
     """Find !`command` patterns and replace them with command stdout.
 
     Commands execute with skill_dir as the working directory.
@@ -150,6 +154,10 @@ async def _execute_shell_commands(body: str, skill_dir: Path) -> str:
     # Process matches in reverse order to preserve string offsets
     for match in reversed(matches):
         command = match.group(1)
+        # Policy rejection must propagate rather than become command-output
+        # text. No subprocess has been started at this boundary.
+        if before_execute is not None:
+            await before_execute(command)
         replacement = await _run_shell_command(command, skill_dir)
         body = body[: match.start()] + replacement + body[match.end() :]
 
@@ -250,6 +258,7 @@ async def preprocess(
     arguments: str | None,
     execute_shell: bool = True,
     trusted: bool = True,
+    before_execute: Callable[[str], Awaitable[None]] | None = None,
 ) -> str:
     """Preprocess skill body content through the full pipeline.
 
@@ -272,6 +281,8 @@ async def preprocess(
         trusted: If False, block shell commands instead of executing them.
             Default is True. Set to False for skills loaded from remote sources
             (git repos) to prevent arbitrary command execution.
+        before_execute: Trusted host policy check immediately before each shell
+            command. It is not called for inline, untrusted or command-free text.
 
     Returns:
         Preprocessed body text ready for delivery.
@@ -279,7 +290,7 @@ async def preprocess(
     body = _substitute_system_variables(body, skill_dir)
     if execute_shell:
         if trusted:
-            body = await _execute_shell_commands(body, skill_dir)
+            body = await _execute_shell_commands(body, skill_dir, before_execute)
         else:
             body = _block_untrusted_shell(body)
     body = _substitute_user_variables(body, arguments)

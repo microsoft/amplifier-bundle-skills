@@ -261,6 +261,98 @@ is the conservative permitted alternative. Cache cleanup does not end that
 window. Native and application-specific bridge enforcement must be qualified
 with their owning modules; fixture loader tests alone do not prove that boundary.
 
+#### Shared acting-window policy and host adapters
+
+`amplifier_module_tool_skills.mcp_policy` supplies `SkillPolicy`, `ToolEffect`
+and async `install_policy`. Native CLI and application hosts use this same
+implementation; they supply connection identity, explicit user consent and
+private session persistence rather than maintain another manifest/grant store.
+
+```python
+policy = SkillPolicy(
+    validate_source=validate_actual_connection_manifest,
+    request_consent=request_explicit_skill_consent,
+    save_state=save_private_session_state,
+    initial_state=trusted_saved_state,
+)
+await install_policy(
+    session.coordinator, policy, classify_concrete_tool,
+    children_enforced=True,
+)
+```
+
+Install in Foundation's `before_initialize(session)` callback for root, resumed
+and spawned sessions. `validate_source(server, entry, binding)` must validate
+the actual selected, connected, host-observed manifest and return an opaque
+configuration/account binding. It is called again before guarded operations;
+model-supplied origin fields cannot mint authority. The callback must retain
+observed historical manifests while their text remains in context, and reject
+removed/rebound connections. No credentials belong in the exported state.
+
+`request_consent(request)` returns literal `True` only following actual user
+approval. The request names `kind` (`execution`, `activation` or `cross_origin`),
+`server`, `uri`, `binding`, `source_binding` and the full `entry`. Execution may
+include `tool_name`; cross-origin reads include `target_server` and
+`resource_uri`. Source admission and ordinary Full access are not this consent.
+Execution approval is reusable for the same whole manifest, not a prompt for
+each command. Nested activation has its own consent; `allowed-tools` is inert.
+
+The installer preserves existing execution wrappers, guards already-mounted
+tools and intercepts future mounts. It registers `mcp.skills_policy` and
+`mcp.skills_resource_guard`. `classify_concrete_tool(tool, arguments)` returns
+`ToolEffect("read" | "execute" | "delegate" | "resource", server=..., uri=...)`.
+Classification is trusted host code using the actual tool/operation, never a
+model's claim that a command is unrelated to a skill. Unknown execution routes
+need the execution gate. Safe reads remain usable without execution consent.
+While remote instructions remain in context, ambiguous command attribution
+cannot bypass consent: the host presents a scoped approval or an actionable
+decline, not a silent global tool shutdown.
+The shared local-fork path additionally checks the current policy immediately
+before each shell-preprocessing command and before child dispatch; classifying
+`load_skill` as a read cannot bypass these internal execution checks. Ordinary
+inline loads and command-free forks do not request code-execution consent.
+If a concrete executor is immutable, this installer refuses it rather than
+substituting a registry-only proxy that leaves retained references unguarded.
+A failed future installation disables activation/execution enforcement until
+the host restores a verified adapter; repeating installation is not recovery.
+
+An application with its own concrete dispatch wrapper can instead call
+`policy.guard_tool(name, arguments, effect=...)` immediately before execution,
+then call `bind_enforcement(children_enforced=...)` after its adapter is installed.
+`tool:pre` observation alone is not enforcement. Nested dispatch and later
+mounts must traverse the same boundary. The shared MCP module calls
+`guard_resource(actual_server, uri)` at final wire dispatch; its returned
+synchronous recheck rejects permission changes while awaiting transport/auth.
+Cached disclosures call `check_cached`, since they have no wire dispatch.
+Hosts using policy proxies must expose that method too.
+
+`export_state()` and constructor `initial_state` use the host's trusted private
+store, never model-supplied metadata. `inherit_from(parent)` is called before
+initializing a context-inheriting child and shares live revocation while copying
+its active origins; clean children use a new policy. Related in-process state
+sinks are updated on grants/revocations. Separate processes must use the host's
+authoritative policy bridge, not independent copied stores. The child adapter
+must be present before setting `children_enforced=True`.
+For a cold child/fork without a live authoritative family store, construct with
+`reuse_grants=False`: origins and revocations survive but consent must be fresh.
+A resumed in-process child can `await reconnect_parent(parent)` before installing
+enforcement; this preserves child-added origins and adopts current parent
+authority without importing stale child grants.
+
+`authority_revision` is a read-only monotonic value also present in snapshots.
+Hosts can mirror it to their authenticated final-dispatch bridge to reject
+revocation while a transport/account check awaits; it is not a remote credential
+or permission grant. Bind the mirror to the actual worker instance/generation,
+not just a restored integer or a count of persistence callback invocations.
+
+`await grant(server, uri, binding, kind="execution")` requests actual consent;
+it does not accept an `approved=True` shortcut. `await revoke(...)` removes
+grants without discarding context origins or restarting work. Content changes
+revoke earlier grants; old still-active content remains identified and needs
+explicit consent again if execution is requested. Failed persistence prevents
+further guarded execution until verified host state is restored. No execution
+approval causes automatic retry of a previously denied call.
+
 ### Global Configuration (Recommended)
 
 Add to `~/.amplifier/settings.yaml` to make skills available to **all bundles**:
