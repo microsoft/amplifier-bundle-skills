@@ -296,6 +296,18 @@ include `tool_name`; cross-origin reads include `target_server` and
 `resource_uri`. Source admission and ordinary Full access are not this consent.
 Execution approval is reusable for the same whole manifest, not a prompt for
 each command. Nested activation has its own consent; `allowed-tools` is inert.
+After an explicitly approved origin advertises a replacement manifest, discovery
+still does not prompt, but loading the replacement requires fresh activation
+consent before its body is returned. Activation approval does not grant execution.
+Origins that have never received approval retain prompt-free discovery and
+ordinary first loading.
+
+Revoking execution consent is not removing source/resource admission. An unchanged
+same-origin companion may still be read, including from cache, after current
+source/account and held-manifest checks plus raw-byte verification. It cannot
+authorize execution or erase the acting window. A changed/invalid manifest,
+tampered bytes, lost source access and cross-origin requests retain their separate
+invalidation, integrity and permission controls.
 
 The installer preserves existing execution wrappers, guards already-mounted
 tools and intercepts future mounts. It registers `mcp.skills_policy` and
@@ -320,6 +332,11 @@ The shared local-fork path additionally checks the current policy immediately
 before each shell-preprocessing command and before child dispatch; classifying
 `load_skill` as a read cannot bypass these internal execution checks. Ordinary
 inline loads and command-free forks do not request code-execution consent.
+Local forks also supply producer-owned `session_metadata.context_inherited`,
+always a boolean derived from the actual filtered messages embedded in the
+instruction, not from arguments or requested depth alone. Hosts must consume
+that witness before child initialization and preserve it on resume. An absent
+`parent_messages` spawn argument does not prove that the instruction is clean.
 If a concrete executor is immutable, this installer refuses it rather than
 substituting a registry-only proxy that leaves retained references unguarded.
 A failed future installation disables activation/execution enforcement until
@@ -347,6 +364,12 @@ For a cold child/fork without a live authoritative family store, construct with
 A resumed in-process child can `await reconnect_parent(parent)` before installing
 enforcement; this preserves child-added origins and adopts current parent
 authority without importing stale child grants.
+Version-1 snapshots now include additive `approval_origins` pairs to remember
+which origins require renewed approval after a manifest replacement. These are
+not grants. The marker survives revocation and shared/cold-child restoration.
+Older snapshots remain readable: existing grants and revoked identities
+conservatively establish prior approval; a snapshot with neither stays prompt-free.
+Do not downgrade an active policy family to code that drops this consent history.
 
 `authority_revision` is a read-only monotonic value also present in snapshots.
 Hosts can mirror it to their authenticated final-dispatch bridge to reject

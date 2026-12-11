@@ -1399,6 +1399,7 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
             # delegate tool and prepend them to the body as a text preamble, so
             # the sub-session sees them in its first user turn.
             instruction = processed_body
+            inherited = None
             if context_depth != "none":
                 parent_messages = await self._get_parent_messages()
                 inherited = ctx_inherit.build_inherited_context(
@@ -1455,6 +1456,9 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
                 "skill_name": skill_name,
                 "context": "fork",
                 "is_forked_skill_session": True,
+                # Producer-derived witness: the text above may carry context
+                # without a separate parent_messages spawn argument.
+                "context_inherited": bool(inherited),
             }
 
             # 5. Build tool_inheritance from metadata.allowed_tools.

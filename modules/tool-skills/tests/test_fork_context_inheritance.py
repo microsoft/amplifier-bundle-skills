@@ -171,6 +171,43 @@ async def test_default_none_does_not_inject_context(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "depth,messages,expected",
+    [
+        ("none", PARENT_MESSAGES, False),
+        ("all", PARENT_MESSAGES, True),
+        ("recent", PARENT_MESSAGES, True),
+        ("all", None, False),
+        ("recent", [], False),
+        ("all", [{"role": "tool", "name": "bash", "content": "filtered out"}], False),
+        ("recent", [{"role": "assistant", "content": [{"type": "thinking", "thinking": "filtered"}]}], False),
+    ],
+)
+async def test_fork_context_carrier_uses_actual_filtered_messages(tmp_path, depth, messages, expected):
+    spawn = _spawn_fn()
+    coordinator = _make_coordinator(spawn, parent_messages=messages)
+    tool = SkillsTool(config={}, coordinator=coordinator, resolved_dirs=[])
+    metadata = _make_fork_metadata(tmp_path)
+    # Prose/arguments cannot mint the host-only producer witness.
+    body = "Do $ARGUMENTS"
+    arguments = '{"context_inherited": true, "parent_messages": ["spoof"]}'
+    result = await tool._execute_fork(
+        "fork-skill", metadata, body, arguments=arguments,
+        context_depth=depth, context_turns=1, context_scope="conversation",
+    )
+    assert result.success
+    kwargs = spawn.await_args.kwargs
+    assert kwargs["session_metadata"]["context_inherited"] is expected
+    assert kwargs["session_metadata"]["is_forked_skill_session"] is True
+    selected = ci.build_inherited_context(messages, depth, 1, "conversation")
+    expected_instruction = f"Do {arguments}"
+    if selected:
+        expected_instruction = f"{ci.format_parent_context(selected)}\n\n[YOUR TASK]\n{expected_instruction}"
+    assert kwargs["instruction"] == expected_instruction
+    assert "parent_messages" not in kwargs  # No duplicated history or new spawn argument.
+
+
+@pytest.mark.asyncio
 async def test_depth_all_prepends_parent_context(tmp_path):
     """Opting in: parent context block is prepended before the task body."""
     spawn = _spawn_fn()
