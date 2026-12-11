@@ -30,6 +30,9 @@ POLICY_CAPABILITY = "mcp.skills_policy"
 MAX_RESOURCES = 512
 MAX_BYTES = 16 * 1024 * 1024
 DISCOVERY_SECONDS = 60
+MAX_CATALOG_PAGES = 1024
+MAX_CATALOG_ENTRIES = 1024
+MAX_CATALOG_BYTES = 64 * 1024 * 1024
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
 
 
@@ -93,6 +96,18 @@ def _json(value: Any) -> str:
 def qualified_name(server: str, uri: str) -> str:
     """Reversible origin namespace, independent of untrusted/nonunique names."""
     return f"mcp://{quote(server, safe='')}/{quote(uri, safe='')}"
+
+def split_qualified_name(key: str) -> tuple[str, str]:
+    """Decode only our canonical origin-qualified names, never a local path."""
+    if not isinstance(key, str) or not key.startswith("mcp://"):
+        raise SkillSourceError("Use an exact origin-qualified MCP skill name")
+    parts = urlsplit(key)
+    server, uri = unquote(parts.netloc), unquote(parts.path[1:])
+    validate_server(server)
+    _uri(uri)
+    if qualified_name(server, uri) != key:
+        raise SkillSourceError("Use an exact origin-qualified MCP skill name")
+    return server, uri
 
 
 def validate_server(server: Any) -> str:
@@ -370,7 +385,10 @@ class MCPSkills:
         self.cache_expiry: dict[tuple[str, str, str, str], float] = {}
         self.errors: list[dict[str, str]] = []
         self._lock = asyncio.Lock()
-        self._discovered = False
+        self.sources: dict[str, tuple] = {}
+        # Listing membership is separate from direct resolution and held text.
+        # An omitted URI is not a revocation of a known directly addressable skill.
+        self.catalogs: dict[str, tuple[tuple, float, dict[str, SkillEntry]]] = {}
 
     def _client(self, server: str):
         if server not in self.servers:
@@ -391,8 +409,60 @@ class MCPSkills:
             raise SkillSourceError("Host MCP skill permission enforcement is unavailable; configure the host's skills policy")
         return policy
 
-    async def _request(self, server: str, method: str, *args, **kwargs) -> dict[str, Any]:
-        client = self._client(server)
+    async def _forget_source(self, server: str) -> None:
+        self.catalogs.pop(server, None)
+        known = {key: entry for key, entry in {**self.entries, **self.held}.items()
+                 if entry.server == server}
+        # Quarantine before awaiting host persistence. Never erase acting scopes.
+        for key in known:
+            self.entries.pop(key, None)
+            self.fresh_until.pop(key, None)
+            self.invalidated.add(key)
+        self.cache = {key: value for key, value in self.cache.items() if key[0] != server}
+        self.cache_expiry = {key: value for key, value in self.cache_expiry.items() if key in self.cache}
+        for entry in known.values():
+            await self._invalidate(entry)
+
+    async def _source(self, server: str) -> tuple:
+        """Current authority AND connection incarnation, without enumeration."""
+        try:
+            client = self._client(server)
+            source = getattr(client, "skills_source", None)
+            if callable(source):
+                async with asyncio.timeout(60):
+                    value = await source()
+                if not isinstance(value, dict):
+                    raise SkillSourceError("MCP skill source identity is unavailable")
+                binding, generation = value.get("binding"), value.get("generation")
+                if not isinstance(generation, str) or not generation:
+                    raise SkillSourceError("MCP skill connection identity is unavailable")
+            else:
+                binding, generation = getattr(client, "source_binding", None), getattr(client, "session", None)
+                if getattr(client, "is_connected", None) is not True or generation is None:
+                    raise SkillSourceError("MCP skill source is disconnected or has no connection identity")
+            if not isinstance(binding, str) or not binding:
+                raise SkillSourceError("MCP skill source authority is unavailable")
+            if self._client(server) is not client:
+                raise SkillSourceError("MCP skill source changed while checking identity")
+            identity = (client, binding, generation)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            await self._forget_source(server)
+            if isinstance(exc, SkillSourceError):
+                raise
+            raise SkillSourceError("MCP skill source changed or is unavailable; refresh its connection explicitly") from exc
+        previous = self.sources.get(server)
+        if previous is not None and previous != identity:
+            await self._forget_source(server)
+        self.sources[server] = identity
+        return identity
+
+    async def _request(self, server: str, method: str, *args, identity=None, **kwargs) -> dict[str, Any]:
+        current = await self._source(server)
+        if identity is not None and identity != current:
+            raise SkillSourceError("MCP skill source changed during the operation")
+        client = current[0]
         try:
             async with asyncio.timeout(60):
                 result = await getattr(client, method)(*args, **kwargs)
@@ -402,17 +472,20 @@ class MCPSkills:
             raise SkillSourceError(
                 f"MCP {method} failed for server {server!r}; check connection, capability and resource permissions"
             ) from exc
+        if await self._source(server) != current:
+            raise SkillSourceError("MCP skill source changed during the operation")
         return complete_result(result)
 
-    async def _observe(self, entry: SkillEntry, ttl_ms: int) -> None:
+    async def _observe(self, entry: SkillEntry, ttl_ms: int, *, publish=True, expires=None) -> None:
         old = self.entries.get(entry.key)
         if old is not None and old.binding != entry.binding:
             await self._invalidate(old)
         policy = self.capability(POLICY_CAPABILITY)
         if policy is not None:
             await policy.observe(entry.server, entry.wire(), entry.binding)
-        self.entries[entry.key] = entry
-        self.fresh_until[entry.key] = time.monotonic() + min(ttl_ms, 86_400_000) / 1000
+        if publish:
+            self.entries[entry.key] = entry
+            self.fresh_until[entry.key] = expires if expires is not None else time.monotonic() + min(ttl_ms, 86_400_000) / 1000
 
     async def _invalidate(self, entry: SkillEntry) -> None:
         self.invalidated.add(entry.key)
@@ -422,51 +495,117 @@ class MCPSkills:
         if policy is not None:
             await policy.invalidate(entry.server, entry.uri, entry.binding)
 
-    async def discover(self, *, refresh: bool = False) -> None:
+    async def discover(self, *, refresh: bool = False) -> dict[str, SkillEntry]:
+        deadline = time.monotonic() + DISCOVERY_SECONDS
+        try:
+            # Includes waiting for an existing operation, all sources/pages,
+            # manifest observations and final source-identity checks.
+            async with asyncio.timeout(DISCOVERY_SECONDS):
+                return await self._discover(refresh=refresh, deadline=deadline)
+        except TimeoutError:
+            self.errors = [{"server": server, "message": "Skill catalog exceeded its discovery deadline; use a known server+uri"}
+                           for server in self.servers]
+            return {}
+
+    async def _discover(self, *, refresh: bool, deadline: float) -> dict[str, SkillEntry]:
         async with self._lock:
-            if self._discovered and not refresh:
-                return
-            self._discovered = True
             self.errors.clear()
+            result = {}
+            identities = {}
             for server in self.servers:
                 try:
-                    async with asyncio.timeout(DISCOVERY_SECONDS):
-                        await self._discover_server(server)
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError
+                    async with asyncio.timeout(remaining):
+                        identity = await self._source(server)
+                        cached = self.catalogs.get(server)
+                        if not refresh and cached is not None and cached[0] == identity and time.monotonic() < cached[1]:
+                            entries = cached[2]
+                        else:
+                            self.catalogs.pop(server, None)
+                            for key, entry in self.entries.items():
+                                if entry.server == server:
+                                    self.fresh_until[key] = 0
+                            entries = await self._discover_server(server, identity)
+                        result.update(entries)
+                        identities[server] = identity
+                except asyncio.CancelledError:
+                    self.catalogs.pop(server, None)
+                    raise
                 except TimeoutError:
+                    self.catalogs.pop(server, None)
                     self.errors.append({"server": server, "message": "Skill catalog exceeded its discovery deadline; use server+uri or list=true,refresh=true"})
                 except SkillSourceError as exc:
+                    self.catalogs.pop(server, None)
                     self.errors.append({"server": server, "message": str(exc)})
+            # A source can change while a later source/page is awaited. Do not
+            # return its earlier private metadata merely because its own list
+            # operation completed successfully.
+            for server, identity in identities.items():
+                try:
+                    if await self._source(server) != identity:
+                        raise SkillSourceError("MCP skill source changed during catalog discovery")
+                except SkillSourceError as exc:
+                    result = {key: entry for key, entry in result.items() if entry.server != server}
+                    self.errors.append({"server": server, "message": str(exc)})
+            return result
 
-    async def _discover_server(self, server: str) -> None:
+    async def _discover_server(self, server: str, identity: tuple) -> dict[str, SkillEntry]:
         cursor = None
         seen_cursors: set[str] = set()
         seen_entries: set[str] = set()
+        staged = {}
+        expires = float("inf")
+        pages, metadata_bytes = 0, 0
         while True:
             # Cooperative even for a faulty in-process bridge returning pages
             # synchronously. The overall deadline includes ALL pages.
             await asyncio.sleep(0)
-            page = await self._request(server, "skills_list", cursor=cursor)
+            if pages >= MAX_CATALOG_PAGES:
+                raise SkillSourceError("Skill catalog exceeded its page budget; use a known server+uri")
+            page = await self._request(server, "skills_list", cursor=cursor, identity=identity)
+            pages += 1
+            expires = min(expires, time.monotonic() + min(page["ttlMs"], 86_400_000) / 1000)
             if not isinstance(page.get("skills"), list):
                 raise SkillSourceError("skills/list must return a skills array")
             for raw in page["skills"]:
+                await asyncio.sleep(0)
                 try:
+                    if len(staged) >= MAX_CATALOG_ENTRIES:
+                        raise SkillSourceError("Skill catalog exceeded its entry budget; use a known server+uri")
+                    metadata_bytes += len(_json(raw).encode("utf-8"))
+                    if metadata_bytes > MAX_CATALOG_BYTES:
+                        raise SkillSourceError("Skill catalog exceeded its metadata budget; use a known server+uri")
                     entry = parse_entry(server, raw)
                     if entry.uri in seen_entries:
                         raise SkillSourceError("skills/list repeats a skill URI across pages")
                     seen_entries.add(entry.uri)
-                    await self._observe(entry, page["ttlMs"])
+                    # Revocations remain monotonic even if a later page fails.
+                    # No new catalog/metadata is published until all pages pass.
+                    await self._observe(entry, page["ttlMs"], publish=False)
+                    staged[entry.key] = entry
                 except SkillSourceError as exc:
                     if isinstance(raw, dict) and isinstance(raw.get("uri"), str):
                         prior = self.entries.get(qualified_name(server, raw["uri"]))
                         if prior is not None:
                             await self._invalidate(prior)
-                    self.errors.append({"server": server, "message": str(exc)})
+                    raise
             cursor = page.get("nextCursor")
             if cursor is None:
                 break
             if not isinstance(cursor, str) or cursor in seen_cursors:
                 raise SkillSourceError("skills/list returned an invalid or repeated pagination cursor")
             seen_cursors.add(cursor)
+        if await self._source(server) != identity:
+            raise SkillSourceError("MCP skill source changed during catalog discovery")
+        for key, entry in staged.items():
+            self.entries[key] = entry
+            self.fresh_until[key] = expires
+        # Zero TTL is usable for this one response, never a reusable snapshot.
+        if expires > time.monotonic():
+            self.catalogs[server] = (identity, expires, staged)
+        return staged
 
     async def get(self, server: str, uri: str) -> SkillEntry:
         async with self._lock:
@@ -474,8 +613,9 @@ class MCPSkills:
 
     async def _get(self, server: str, uri: str) -> SkillEntry:
         _uri(uri)
+        identity = await self._source(server)
         try:
-            result = await self._request(server, "skills_get", uri)
+            result = await self._request(server, "skills_get", uri, identity=identity)
             entry = parse_entry(server, result.get("skill"))
             if entry.uri != uri:
                 raise SkillSourceError("skills/get returned a different skill URI")
@@ -485,10 +625,21 @@ class MCPSkills:
                 await self._invalidate(prior)
             raise
         await self._observe(entry, result["ttlMs"])
+        if await self._source(server) != identity:
+            raise SkillSourceError("MCP skill source changed during resolution")
         return entry
 
-    def info(self, key: str) -> dict[str, Any]:
-        entry = self.entries[key]
+    async def get_info(self, key: str) -> dict[str, Any]:
+        async with self._lock:
+            server, uri = split_qualified_name(key)
+            await self._source(server)
+            entry = self.entries.get(key)
+            if entry is None or time.monotonic() >= self.fresh_until.get(key, 0):
+                entry = await self._get(server, uri)
+            return self.info(key, entry=entry)
+
+    def info(self, key: str, *, entry=None) -> dict[str, Any]:
+        entry = entry or self.entries[key]
         return {
             "name": key, "skill_name": entry.frontmatter["name"],
             "description": entry.frontmatter["description"], "path": None,
@@ -498,10 +649,15 @@ class MCPSkills:
             "loaded": key in self.held, "requires_reload": key in self.invalidated,
         }
 
-    async def _read(self, entry: SkillEntry, uri: str) -> tuple[bytes, str | None]:
+    async def _read(self, entry: SkillEntry, uri: str, *, reloading=False, identity=None) -> tuple[bytes, str | None]:
         policy = self._policy()
         expected = entry.file(uri)
-        self._client(entry.server)  # Disconnect/removal never becomes cached filesystem trust.
+        current = await self._source(entry.server)
+        if identity is not None and current != identity:
+            raise SkillSourceError("MCP skill source changed before content read")
+        identity = current
+        if entry.key in self.invalidated and not reloading:
+            raise SkillSourceError("Held skill source changed; resolve and reload it explicitly")
         await policy.check(entry.server, entry.uri, entry.binding, uri)
         key = entry.server, entry.uri, entry.binding, uri
         if key in self.cache:
@@ -515,10 +671,12 @@ class MCPSkills:
                 check_cached = getattr(policy, "check_cached", None)
                 if callable(check_cached):
                     await check_cached(entry.server, entry.uri, entry.binding, uri)
+                if await self._source(entry.server) != identity:
+                    raise SkillSourceError("MCP skill source changed before cached delivery")
                 return data, mime
             self.cache.pop(key, None)
             self.cache_expiry.pop(key, None)
-        result = await self._request(entry.server, "skills_read_resource", uri)
+        result = await self._request(entry.server, "skills_read_resource", uri, identity=identity)
         data, mime = resource_bytes(result, expected)
         # Cache is private to this session, including public server responses.
         # ttlMs=0 forbids storing the response, not size/digest verification.
@@ -531,9 +689,11 @@ class MCPSkills:
         self, key: str, *, refresh: bool = False, resolved: SkillEntry | None = None,
     ) -> dict[str, Any]:
         async with self._lock:
+            server, uri = split_qualified_name(key)
+            identity = await self._source(server)
             entry = self.entries.get(key)
             if entry is None:
-                raise SkillSourceError("Unknown origin-qualified skill; use server and uri to resolve an unlisted skill")
+                entry = await self._get(server, uri)
             if resolved is not None and (resolved.key != key or resolved.binding != entry.binding):
                 raise SkillSourceError("Skill changed between direct resolution and load; resolve it again")
             if refresh or (resolved is None and key not in self.held and time.monotonic() >= self.fresh_until.get(key, 0)):
@@ -543,7 +703,8 @@ class MCPSkills:
             policy = self._policy()
             await policy.observe(entry.server, entry.wire(), entry.binding)
             try:
-                data, _ = await self._read(entry, entry.uri)
+                data, _ = await self._read(entry, entry.uri, identity=identity,
+                                           reloading=resolved is not None or refresh)
                 text = verify_frontmatter(data, entry)
             except SkillSourceError:
                 await self._invalidate(entry)
@@ -551,6 +712,8 @@ class MCPSkills:
             # A failed verification is not a loaded skill. Establish gates only
             # after verification, but before returning any bytes to the model.
             await policy.activate(entry.server, entry.wire(), entry.binding)
+            if await self._source(server) != identity:
+                raise SkillSourceError("MCP skill source changed before content delivery")
             self.held[key] = entry
             self.invalidated.discard(key)
             return {
@@ -575,12 +738,16 @@ class MCPSkills:
                 if directory is not None:
                     if relative_to is not None:
                         raise SkillSourceError("Use a skill-root-relative directory path")
-                    self._client(entry.server)
+                    identity = await self._source(entry.server)
+                    if key in self.invalidated:
+                        raise SkillSourceError("Held skill source changed; refresh and reload it")
                     await self._policy().check(entry.server, entry.uri, entry.binding, entry.uri)
+                    if await self._source(entry.server) != identity:
+                        raise SkillSourceError("MCP skill source changed before directory delivery")
                     children = entry.directory(directory)
                     if directory not in {"", ".", "./"} and not children:
                         raise SkillSourceError("Directory is not present in the held skill manifest")
-                    return {**self.info(key), "directory": directory, "children": children}
+                    return {**self.info(key, entry=entry), "directory": directory, "children": children}
                 if resource is None:
                     raise SkillSourceError("Provide a companion resource or directory")
                 uri = entry.resolve(resource, relative_to=relative_to)

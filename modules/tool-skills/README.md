@@ -171,10 +171,15 @@ connection, imports no MCP client and depends on no particular application.
 It does not register arbitrary MCP sources through the model-facing `source`
 argument.
 
-The source builds metadata from `skills/list` without downloading any file.
+Explicit list/search requests build metadata from `skills/list` without
+downloading any file. Provider requests and local skill operations never
+enumerate MCP sources. Remote names, URIs, descriptions and diagnostics remain
+untrusted tool-result data; they are not injected into the system prompt or
+the local `SkillsDiscovery` catalog. Automatic visibility supplies only a fixed
+host-authored discovery hint. This also applies after a remote listing.
 Every remote identifier includes both origins:
 `mcp://<percent-encoded-server>/<percent-encoded-full-SKILL.md-URI>`.
-Use the exact identifier from `load_skill(list=true)` or the visible catalog.
+Use the exact identifier from `load_skill(list=true)` or search results.
 Same-named local skills keep their existing precedence; remote names never
 substitute for local names or skills from another server.
 
@@ -186,7 +191,8 @@ load_skill(skill_name="<exact remote identifier>", refresh=true)
 load_skill(list=true, refresh=true)
 ```
 
-Direct `server` + `uri` loading calls `skills/get`, including skills omitted
+Direct `server` + `uri` loading calls `skills/get` without catalog enumeration,
+including skills omitted
 from an empty or partial listing. A URI scheme alone never establishes a skill.
 Files are fetched only on load/read. Each read verifies raw-byte length and
 SHA-256; `SKILL.md` additionally verifies the entire parsed frontmatter.
@@ -212,9 +218,23 @@ nested `SKILL.md` files read as companions remain data, never activation.
 When a nested file contains relative references, pass its returned
 `reference_base` as `relative_to` on the next resource read. This resolves the
 reference against that nested directory without activating the nested skill.
+Catalog snapshots are bound to current source authority and connection
+incarnation, and expire at the earliest page TTL. A successful empty/smaller
+refresh replaces listing membership; a failed refresh never publishes partial
+pages or presents the old snapshot as current. Omission and TTL expiry do not
+revoke a directly addressable URI or remove restrictions on already loaded text.
+Known-name inspection revalidates expired metadata through `skills/get`.
+Source/account replacement or disconnect quarantines old metadata and cached
+bytes; old acting scopes remain enforced. Held companion metadata comes from
+the held manifest, not from mutable listing membership.
+
 Resource TTLs expire independently of held manifest integrity. Explicit catalog
-refresh retries unavailable sources; discovery has a whole-operation deadline,
-not an unbounded loop of individually timed requests.
+refresh retries unavailable sources. Discovery has a 60-second whole-operation
+deadline, including queued discovery, all sources/pages and identity checks.
+Per-source discovery additionally permits at most 1,024 pages, 1,024 entries and
+64 MiB serialized manifest metadata. These are discovery work limits, not smaller
+resource/content limits; 512-entry catalogs and the 512-resource/16-MiB per-skill
+boundary remain supported. Cancellation starts no automatic retry.
 
 Remote frontmatter is preserved for inspection and equality checks, but hooks,
 shell preprocessing, model/fork selection and `allowed-tools` are not executed
@@ -235,6 +255,14 @@ Before first provider request/use, supply these coordinator capabilities:
   official wire dictionaries, including `resultType`, `ttlMs`, `cacheScope`
   and raw text/blob content. The transport owner supplies mandatory request
   metadata and negotiates extension/resources capabilities.
+  Every client also supplies current source authority and connection identity:
+  native clients expose nonempty `source_binding`, `session` and
+  `is_connected`; remote proxies provide `async skills_source()` returning
+  nonempty opaque `binding` and `generation` strings after checking the current
+  caller, selection, connection and account. That identity query must not
+  enumerate, reconnect, rebind, or disclose credentials. Missing identity support
+  fails closed, rather than falling back to a server label. Unified implements
+  this query on its existing private Skills bridge.
 * `mcp.skills_policy`: asynchronous `observe(server, entry, binding)`,
   `activate(server, entry, binding)`,
   `check(server, skill_uri, binding, resource_uri)`, and

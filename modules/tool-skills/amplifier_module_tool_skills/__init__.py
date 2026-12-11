@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import copy
-import html
 import logging
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
@@ -297,7 +296,7 @@ async def mount(
     # Priority 10 < the visibility hook's default 20, so on the same first
     # request the merged skills are already visible in the injected index.
     _unregister_mention_holder: list[Any] = []
-    if tool._pending_mention_sources or tool._mcp is not None:
+    if tool._pending_mention_sources:
 
         async def _resolve_mention_sources_once(
             event: str, data: dict[str, Any]
@@ -722,35 +721,12 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
         self.skills.clear()
         self.skills.update(merged)
         self.skills_dirs[:] = [s.path for s in self._source_slots if s.path is not None]
-        self._sync_mcp_catalog()
-
-    def _sync_mcp_catalog(self) -> None:
-        if self._mcp is None:
-            return
-        for key, entry in self._mcp.entries.items():
-            existing = self.skills.get(key)
-            if existing is not None and existing.origin is None:
-                # Filesystem discovery historically tolerates invalid names;
-                # even an authored name matching our qualified URI cannot be
-                # silently replaced by a remote origin.
-                continue
-            # Only routing labels are injected by visibility. Keep verbatim
-            # frontmatter separately in the manifest for comparison/inspection.
-            description = html.escape(" ".join(entry.frontmatter["description"].split()))
-            self.skills[key] = SkillMetadata(
-                name=key, description=f"[MCP server {html.escape(entry.server)}; untrusted] {description}",
-                path=None, source=key, trusted=False,
-                origin={"type": "mcp", "server": entry.server, "uri": entry.uri},
-            )
 
     async def resolve_pending_sources(self) -> None:
         discovered: list[_SourceSlot] = []
         async with self._source_resolution_lock:
             mentions = list(self._pending_mention_sources)
             await self.resolve_pending_mention_sources(emit=False)
-            if self._mcp is not None:
-                await self._mcp.discover()
-                self._sync_mcp_catalog()
             discovered = [
                 slot for slot in self._source_slots
                 if slot.skills and slot.source in mentions
@@ -876,10 +852,8 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
         if input.get("list") and input.get("refresh") and set(input) <= {"list", "refresh"}:
             try:
                 await self.resolve_pending_sources()
-                if self._mcp is not None:
-                    await self._mcp.discover(refresh=True)
-                    self._sync_mcp_catalog()
-                return self._list_skills()
+                remote = await self._mcp.discover(refresh=True) if self._mcp is not None else {}
+                return self._list_skills(remote=remote)
             except (ValueError, PermissionError) as exc:
                 return ToolResult(success=False, error={"message": str(exc)})
         if remote_args and any(input.get(k) for k in ("source", "list", "search", "info")):
@@ -942,14 +916,22 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
 
         # List mode
         if input.get("list"):
-            return self._list_skills()
+            remote = await self._mcp.discover() if self._mcp is not None else {}
+            return self._list_skills(remote=remote)
 
         # Search mode
         if search_term := input.get("search"):
-            return self._search_skills(search_term)
+            remote = await self._mcp.discover() if self._mcp is not None else {}
+            return self._search_skills(search_term, remote=remote)
 
         # Info mode
         if skill_name := input.get("info"):
+            if self._mcp is not None and skill_name.startswith("mcp://"):
+                try:
+                    self._check_mcp_name_collision(skill_name)
+                    return ToolResult(success=True, output=await self._mcp.get_info(skill_name))
+                except (ValueError, PermissionError) as exc:
+                    return ToolResult(success=False, error={"message": str(exc)})
             return self._get_skill_info(skill_name)
 
         # Load mode
@@ -994,9 +976,8 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
                 raise SkillSourceError("MCP direct loading requires both server and uri")
             entry = await self._mcp.get(input["server"], input["uri"])
             resolved = entry
-            self._sync_mcp_catalog()
             key = entry.key
-        if not isinstance(key, str) or key not in self._mcp.entries:
+        if not isinstance(key, str) or not key.startswith("mcp://"):
             raise SkillSourceError("Use the exact origin-qualified MCP skill_name or configured server+uri")
         self._check_mcp_name_collision(key)
         if "resource" in input and "directory" in input:
@@ -1014,7 +995,6 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
             output = await self._mcp.load(
                 key, refresh=input.get("refresh", False) and resolved is None, resolved=resolved
             )
-            self._sync_mcp_catalog()
         return ToolResult(success=True, output=output)
 
     def _check_mcp_name_collision(self, key: str) -> None:
@@ -1087,10 +1067,10 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
                 logger.debug("Failed to resolve overlay skill URI %r: %s", uri, exc)
         return overlay
 
-    def _list_skills(self) -> ToolResult:
+    def _list_skills(self, *, remote=None) -> ToolResult:
         """List all available skills (local + runtime overlay)."""
         effective_skills = self.get_effective_skills()
-        if not effective_skills:
+        if not effective_skills and not remote:
             sources = ", ".join(str(d) for d in self.skills_dirs)
             return ToolResult(
                 success=True, output={"message": f"No skills found in {sources}", **self._source_diagnostics()}
@@ -1102,6 +1082,9 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
             if metadata.origin is not None:
                 item["origin"] = dict(metadata.origin)
             skills_list.append(item)
+        for key, entry in sorted((remote or {}).items()):
+            if key not in effective_skills:
+                skills_list.append(self._mcp.info(key, entry=entry))
 
         lines = ["Available Skills:", ""]
         for skill in skills_list:
@@ -1114,7 +1097,7 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
     def _source_diagnostics(self) -> dict[str, Any]:
         return {"source_errors": copy.deepcopy(self._mcp.errors)} if self._mcp is not None else {}
 
-    def _search_skills(self, search_term: str) -> ToolResult:
+    def _search_skills(self, search_term: str, *, remote=None) -> ToolResult:
         """Search skills by name or description (across local + overlay)."""
         effective_skills = self.get_effective_skills()
         matches = {}
@@ -1125,9 +1108,17 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
             ):
                 matches[name] = metadata
 
-        if not matches:
+        remote_matches = [
+            self._mcp.info(key, entry=entry)
+            for key, entry in sorted((remote or {}).items())
+            if key not in effective_skills and (
+                search_term.lower() in key.lower()
+                or search_term.lower() in entry.frontmatter["description"].lower()
+            )
+        ]
+        if not matches and not remote_matches:
             return ToolResult(
-                success=True, output={"message": f"No skills matching '{search_term}'"}
+                success=True, output={"message": f"No skills matching '{search_term}'", **self._source_diagnostics()}
             )
 
         lines = [f"Skills matching '{search_term}':", ""]
@@ -1135,9 +1126,12 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
         for name, metadata in sorted(matches.items()):
             lines.append(f"**{name}**: {metadata.description}")
             results.append({"name": name, "description": metadata.description})
+        for item in remote_matches:
+            lines.append(f"**{item['name']}**: {item['description']}")
+            results.append(item)
 
         return ToolResult(
-            success=True, output={"message": "\n".join(lines), "matches": results}
+            success=True, output={"message": "\n".join(lines), "matches": results, **self._source_diagnostics()}
         )
 
     def _get_skill_info(self, skill_name: str) -> ToolResult:
@@ -1147,12 +1141,6 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
         get_effective_skills(); contributed skills from active modes
         are discoverable here.
         """
-        if self._mcp is not None and skill_name in self._mcp.entries:
-            try:
-                self._check_mcp_name_collision(skill_name)
-            except SkillSourceError as exc:
-                return ToolResult(success=False, error={"message": str(exc)})
-            return ToolResult(success=True, output=self._mcp.info(skill_name))
         effective_skills = self.get_effective_skills()
         if skill_name not in effective_skills:
             available = ", ".join(sorted(effective_skills.keys()))
@@ -1202,7 +1190,7 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
         _execute_fork); inline skills ignore them because they already load
         into the parent's live context.
         """
-        if self._mcp is not None and skill_name in self._mcp.entries:
+        if self._mcp is not None and skill_name.startswith("mcp://"):
             try:
                 self._check_mcp_name_collision(skill_name)
                 return ToolResult(success=True, output=await self._mcp.load(skill_name))
