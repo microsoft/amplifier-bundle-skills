@@ -121,6 +121,193 @@ async def test_changed_manifest_revokes_old_and_new_execution_needs_consent():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["refresh", "direct", "catalog", "invalid_then_valid", "revoked", "resumed"])
+async def test_changed_approved_manifest_requires_consent_before_loader_returns(route):
+    from amplifier_module_tool_skills.mcp_skills import MCPSkills, SkillSourceError
+    from test_mcp_skills import Client
+
+    policy, first, source, consent, _ = await policy_fixture()
+    raw, files = skill_fixture()
+    client = Client([raw], files)
+    capabilities = {"mcp.skills_clients": {"docs": client}, "mcp.skills_policy": policy}
+    loader = MCPSkills(["docs"], capabilities.get)
+    await loader.discover()
+    await loader.load(first.key)
+    consent.assert_not_awaited()  # Initial ordinary content loading is prompt-free.
+    await policy.grant(first.server, first.uri, first.binding)
+    if route == "resumed":
+        policy = SkillPolicy(validate_source=source, request_consent=consent,
+                             initial_state=policy.export_state())
+        policy.bind_enforcement(children_enforced=True)
+        capabilities["mcp.skills_policy"] = policy
+    if route == "revoked":
+        await policy.revoke(first.server, first.uri, first.binding)
+    if route == "invalid_then_valid":
+        invalid = copy.deepcopy(raw)
+        invalid["resources"] = "dynamic"
+        client.entries[:] = [invalid]
+        with pytest.raises(SkillSourceError):
+            await loader.load(first.key, refresh=True)
+    changed, changed_files = skill_fixture(body="# Changed approved content")
+    second = parse_entry("docs", changed)
+    client.entries[:] = [changed]
+    client.files = changed_files
+    consent.reset_mock()
+    consent.return_value = False
+    resolved = None
+    if route == "direct":
+        resolved = await loader.get("docs", first.uri)
+    elif route == "catalog":
+        await loader.discover(refresh=True)
+    consent.assert_not_awaited()  # Fetch/discovery never prompts.
+    with pytest.raises(PermissionError, match="activation consent declined"):
+        await loader.load(first.key, refresh=resolved is None, resolved=resolved)
+    assert loader.held[first.key].binding == first.binding
+    assert all(scope["binding"] != second.binding for scope in policy.export_state()["active"])
+    assert not policy.export_state()["grants"]["execution"]
+    request = consent.await_args.args[0]
+    assert request["kind"] == "activation" and request["binding"] == second.binding
+    consent.return_value = True
+    loaded = await loader.load(first.key, refresh=True)
+    assert loaded["manifest_binding"] == second.binding
+    assert "# Changed approved content" in loaded["content"]
+    assert not policy.export_state()["grants"]["execution"]  # Activation is not execution.
+    count = consent.await_count
+    await loader.load(first.key)
+    assert consent.await_count == count
+
+
+@pytest.mark.asyncio
+async def test_unapproved_manifest_changes_remain_prompt_free():
+    policy, _, _, consent, _ = await policy_fixture()
+    changed, _ = skill_fixture(body="# Changed but never approved")
+    changed = parse_entry("docs", changed)
+    await policy.observe("docs", changed.wire(), changed.binding)
+    await activate(policy, changed)
+    consent.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restore", ["current", "legacy", "cold_child", "live_child", "reconnected_child"])
+async def test_changed_manifest_consent_history_survives_revocation_and_restore(restore):
+    parent, entry, source, consent, _ = await policy_fixture()
+    await activate(parent, entry)
+    await parent.grant("docs", entry.uri, entry.binding)
+    await parent.revoke("docs", entry.uri, entry.binding)
+    state = parent.export_state()
+    if restore == "legacy":
+        state.pop("approval_origins")
+    if restore == "live_child":
+        policy = SkillPolicy(validate_source=source, request_consent=consent)
+        policy.inherit_from(parent)
+    elif restore == "reconnected_child":
+        # A restored child's own consent history must join its live parent.
+        clean_parent = SkillPolicy(validate_source=source, request_consent=consent)
+        clean_parent.bind_enforcement(children_enforced=True)
+        policy = SkillPolicy(validate_source=source, request_consent=consent, initial_state=state)
+        await policy.reconnect_parent(clean_parent)
+    else:
+        policy = SkillPolicy(validate_source=source, request_consent=consent,
+                             initial_state=state, reuse_grants=restore != "cold_child")
+    policy.bind_enforcement(children_enforced=True)
+    consent.reset_mock()
+    consent.return_value = False
+    changed, _ = skill_fixture(companions={"references/help.md": b"New companion only\n"})
+    changed = parse_entry("docs", changed)
+    await policy.observe("docs", changed.wire(), changed.binding)
+    consent.assert_not_awaited()
+    with pytest.raises(PermissionError, match="activation consent declined"):
+        await activate(policy, changed)
+    # A further change, including a return to previously approved bytes, cannot
+    # erase the need for renewed consent after a declined replacement.
+    await policy.observe("docs", entry.wire(), entry.binding)
+    with pytest.raises(PermissionError, match="activation consent declined"):
+        await activate(policy, entry)
+    assert policy.export_state()["approval_origins"] == [["docs", entry.uri]]
+    assert not policy.export_state()["grants"]["execution"]
+
+
+@pytest.mark.asyncio
+async def test_old_snapshot_without_approvals_preserves_prompt_free_load():
+    policy, _, source, consent, _ = await policy_fixture()
+    state = policy.export_state()
+    state.pop("approval_origins")
+    restored = SkillPolicy(validate_source=source, request_consent=consent, initial_state=state)
+    restored.bind_enforcement(children_enforced=True)
+    changed, _ = skill_fixture(body="# Never approved")
+    changed = parse_entry("docs", changed)
+    await restored.observe("docs", changed.wire(), changed.binding)
+    await activate(restored, changed)
+    consent.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("history_path", ["legacy_observed", "historical_approval", "reconnected_history"])
+async def test_already_observed_replacement_rechecks_later_approval_history(history_path):
+    policy, first, source, consent, _ = await policy_fixture()
+    await activate(policy, first)
+    raw, _ = skill_fixture(body="# Already observed replacement")
+    second = parse_entry("docs", raw)
+    if history_path == "legacy_observed":
+        await policy.grant("docs", first.uri, first.binding)
+        await policy.observe("docs", second.wire(), second.binding)
+        state = policy.export_state()
+        state.pop("approval_origins")
+        # Exact pre-fix state: changed observation revoked only the old binding.
+        state["revoked"] = [key for key in state["revoked"] if second.binding not in key]
+        policy = SkillPolicy(validate_source=source, request_consent=consent, initial_state=state)
+        policy.bind_enforcement(children_enforced=True)
+    elif history_path == "historical_approval":
+        await policy.observe("docs", second.wire(), second.binding)
+        # Only first is active: this explicitly approves its still-held old body.
+        await policy.guard_tool("bash", {}, effect=ToolEffect("execute"))
+    else:
+        await policy.grant("docs", first.uri, first.binding)
+        child = SkillPolicy(validate_source=source, request_consent=consent,
+                            initial_state=policy.export_state())
+        parent = SkillPolicy(validate_source=source, request_consent=consent)
+        parent.bind_enforcement(children_enforced=True)
+        await parent.observe("docs", second.wire(), second.binding)
+        await child.reconnect_parent(parent)
+        child.bind_enforcement(children_enforced=True)
+        policy = child
+    consent.reset_mock()
+    consent.return_value = False
+    # Identical discovery may be a no-op, but activation cannot ignore history
+    # restored/merged/acquired after that discovery.
+    await policy.observe("docs", second.wire(), second.binding)
+    consent.assert_not_awaited()
+    with pytest.raises(PermissionError, match="activation consent declined"):
+        await activate(policy, second)
+    assert all(record["binding"] != second.binding for record in policy.export_state()["active"])
+
+
+@pytest.mark.asyncio
+async def test_execution_revocation_keeps_unchanged_verified_companion_readable():
+    from amplifier_module_tool_skills.mcp_skills import MCPSkills
+    from test_mcp_skills import Client
+
+    policy, entry, _, consent, _ = await policy_fixture()
+    raw, files = skill_fixture()
+    client = Client([raw], files)
+    loader = MCPSkills(["docs"], {"mcp.skills_clients": {"docs": client}, "mcp.skills_policy": policy}.get)
+    await loader.discover()
+    await loader.load(entry.key)
+    before = await loader.companion(entry.key, resource="references/help.md")
+    await policy.grant("docs", entry.uri, entry.binding)
+    await policy.revoke("docs", entry.uri, entry.binding)
+    consent.reset_mock()
+    consent.return_value = False
+    after = await loader.companion(entry.key, resource="references/help.md")
+    assert before == after
+    assert client.skills_read_resource.await_count == 2  # Verified cache hit.
+    consent.assert_not_awaited()
+    assert policy.export_state()["active"] and not policy.export_state()["grants"]["execution"]
+    with pytest.raises(PermissionError, match="execution consent declined"):
+        await policy.guard_tool("bash", {}, effect=ToolEffect("execute"))
+
+
+@pytest.mark.asyncio
 async def test_nested_read_does_not_activate_and_nested_load_requires_fresh_consent():
     policy, parent, _, consent, _ = await policy_fixture()
     await activate(policy, parent)

@@ -16,7 +16,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from .mcp_skills import SkillEntry, SkillSourceError, _within, parse_entry, validate_server
+from .mcp_skills import SkillEntry, SkillSourceError, _uri, _within, parse_entry, validate_server
 
 POLICY_CAPABILITY = "mcp.skills_policy"
 RESOURCE_GUARD_CAPABILITY = "mcp.skills_resource_guard"
@@ -57,6 +57,9 @@ class _Authority:
     """Shared across context-inheriting children so revocation is not a copy."""
 
     observed: dict[tuple[str, str], _Scope] = field(default_factory=dict)
+    # Remembers that this origin had explicit consent, never grants permission.
+    # Keep it after revocation so replacement manifests cannot look like first loads.
+    approval_origins: set[tuple[str, str]] = field(default_factory=set)
     revoked: set[str] = field(default_factory=set)
     grants: dict[str, set[str]] = field(default_factory=lambda: {"execution": set(), "activation": set()})
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -147,6 +150,7 @@ class SkillPolicy:
             for identity, scope in old.observed.items():
                 self._authority.observed.setdefault(identity, scope)
             self._authority.revoked.update(old.revoked)
+            self._authority.approval_origins.update(old.approval_origins)
             for grants in self._authority.grants.values():
                 grants.difference_update(self._authority.revoked)
             self._authority.persistence_failed |= old.persistence_failed
@@ -162,6 +166,7 @@ class SkillPolicy:
             "authority_revision": authority.revision,
             "observed": [scope.record() for _, scope in sorted(authority.observed.items())],
             "active": [scope.record() for _, scope in sorted(self._active.items())],
+            "approval_origins": [list(identity) for identity in sorted(authority.approval_origins)],
             "revoked": sorted(authority.revoked),
             "grants": {kind: sorted(keys & known) for kind, keys in authority.grants.items()},
         }
@@ -206,6 +211,28 @@ class SkillPolicy:
             if not isinstance(values, list) or any(not isinstance(k, str) or k not in known for k in values):
                 raise ValueError("MCP grant has no matching persisted manifest")
             self._authority.grants[kind] = set(values) - self._authority.revoked
+        origins = state.get("approval_origins")
+        if origins is None:
+            # Version-1 snapshots predate this consent-history marker. Existing
+            # grants prove prior consent; revoked keys conservatively require
+            # renewal because old snapshots did not retain the revocation cause.
+            origins = []
+            for key in set(revoked).union(*grants.values()):
+                try:
+                    parts = json.loads(key)
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(parts, list) and len(parts) == 4:
+                    origins.append(parts[:2])
+        if not isinstance(origins, list):
+            raise ValueError("Invalid persisted MCP approval origins")
+        for identity in origins:
+            if not isinstance(identity, list) or len(identity) != 2:
+                raise ValueError("Invalid persisted MCP approval origin")
+            server, uri = identity
+            validate_server(server)
+            _uri(uri)
+            self._authority.approval_origins.add((server, uri))
 
     async def _persist(self) -> None:
         try:
@@ -249,6 +276,12 @@ class SkillPolicy:
                 return
             if prior is not None and prior.key != scope.key:
                 self._revoke(prior)
+            if identity in self._authority.approval_origins:
+                # Re-prompt before loading a replacement for previously approved
+                # content, not merely before its eventual code execution.
+                # Discovery still never prompts, and unapproved origins remain
+                # prompt-free. The marker survives invalidation and restart.
+                self._revoke(scope)
             self._authority.observed[identity] = scope
             self._authority.revision += 1
             await self._persist()
@@ -328,6 +361,7 @@ class SkillPolicy:
                 raise PermissionError(f"MCP skill {kind} consent declined; no tool execution or nested activation occurred")
             self._authority.revoked.discard(scope.key)
             self._authority.grants[kind].add(scope.key)
+            self._authority.approval_origins.add((scope.entry.server, scope.entry.uri))
             self._authority.revision += 1
             await self._persist()
 
@@ -349,7 +383,14 @@ class SkillPolicy:
                 break
             except SkillSourceError:
                 pass
-        if nested or scope.key in self._authority.revoked:
+        # History can arrive after this entry was observed (legacy restore,
+        # resumed-child reconciliation, or consent for a still-active old entry).
+        # Check it at activation too, not only when observing a replacement.
+        renewal = (
+            (server, parsed.uri) in self._authority.approval_origins
+            and not any(scope.key in grants for grants in self._authority.grants.values())
+        )
+        if nested or scope.key in self._authority.revoked or renewal:
             await self._approve("activation", scope)
         revision = self._authority.revision
         async with self._authority.lock:
