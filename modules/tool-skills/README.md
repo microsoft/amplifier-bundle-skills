@@ -299,7 +299,16 @@ each command. Nested activation has its own consent; `allowed-tools` is inert.
 
 The installer preserves existing execution wrappers, guards already-mounted
 tools and intercepts future mounts. It registers `mcp.skills_policy` and
-`mcp.skills_resource_guard`. `classify_concrete_tool(tool, arguments)` returns
+`mcp.skills_resource_guard`, plus the synchronous host-only
+`mcp.skills_guard_executor(raw_tool) -> raw_tool`. Host registration views that
+retain an earlier mount callable must invoke this guard **before** constructing
+work/media wrappers or capturing the raw executor. It is the same idempotent
+guard used by normal mounts, not a second policy. Repeated calls for the same
+tool preserve its guarded callable; immutable executors fail closed. Wrappers
+must keep their own `execute` assignment local rather than forward it to their
+delegate, and must not replace the guarded raw executor afterward. A callable
+captured before guarding is not retroactively protected.
+`classify_concrete_tool(tool, arguments)` returns
 `ToolEffect("read" | "execute" | "delegate" | "resource", server=..., uri=...)`.
 Classification is trusted host code using the actual tool/operation, never a
 model's claim that a command is unrelated to a skill. Unknown execution routes

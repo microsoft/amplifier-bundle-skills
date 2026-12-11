@@ -20,6 +20,7 @@ from .mcp_skills import SkillEntry, SkillSourceError, _within, parse_entry, vali
 
 POLICY_CAPABILITY = "mcp.skills_policy"
 RESOURCE_GUARD_CAPABILITY = "mcp.skills_resource_guard"
+EXECUTOR_GUARD_CAPABILITY = "mcp.skills_guard_executor"
 INSTALLATION_CAPABILITY = "mcp.skills_enforcement"
 
 
@@ -479,6 +480,9 @@ async def install_policy(coordinator, policy: SkillPolicy, classify_tool: Callab
     Call before initialize. The host must pass trusted classification of every
     concrete tool (unknown/effectful => execute), and install context inheritance
     before allowing delegation. Cleanup is host-lifecycle only, not model-callable.
+    After installation, the synchronous mcp.skills_guard_executor(tool) capability
+    applies this same idempotent guard to a raw tool before host/media wrappers
+    capture its executor, including registration paths with an older mount handle.
     """
     existing = coordinator.get_capability(INSTALLATION_CAPABILITY)
     if existing is not None:
@@ -531,4 +535,5 @@ async def install_policy(coordinator, policy: SkillPolicy, classify_tool: Callab
     policy.bind_enforcement(children_enforced=children_enforced)
     coordinator.register_capability(POLICY_CAPABILITY, policy)
     coordinator.register_capability(RESOURCE_GUARD_CAPABILITY, policy.guard_resource)
+    coordinator.register_capability(EXECUTOR_GUARD_CAPABILITY, wrap)
     coordinator.register_capability(INSTALLATION_CAPABILITY, policy)

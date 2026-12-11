@@ -302,6 +302,90 @@ async def test_installer_preserves_existing_guard_and_nested_tool_dispatch():
 
 
 @pytest.mark.asyncio
+async def test_executor_capability_guards_raw_tool_before_captured_mount_wrappers():
+    coordinator = ModuleCoordinator()
+    captured_mount = coordinator.mount  # A host registration view predates installation.
+    policy, entry, _, consent, _ = await policy_fixture(ready=False, consent=False)
+
+    def classify(tool, args):
+        return ToolEffect("execute")
+
+    await install_policy(coordinator, policy, classify)
+    guard_executor = coordinator.get_capability("mcp.skills_guard_executor")
+    assert callable(guard_executor)
+    await install_policy(coordinator, policy, classify)
+    assert coordinator.get_capability("mcp.skills_guard_executor") is guard_executor
+    await activate(policy, entry)
+    raw = Tool()
+    original_execute = raw.execute
+    prior_guard = AsyncMock()
+
+    async def guarded(args):
+        await prior_guard(args)
+        return await original_execute(args)
+
+    raw.execute = guarded
+    assert guard_executor(raw) is raw
+    executor = raw.execute
+    assert guard_executor(raw) is raw and raw.execute is executor
+    host_guard = AsyncMock()
+
+    class HostWrapper:
+        """Captures the already-guarded callable, as a media/work adapter may."""
+
+        name = raw.name
+        description = raw.description
+        input_schema = raw.input_schema
+
+        def __init__(self, tool):
+            self._execute = tool.execute
+
+        async def execute(self, args):
+            await host_guard(args)
+            return await self._execute(args)
+
+    wrapper = HostWrapper(raw)
+    await captured_mount("tools", wrapper, name="captured")
+    assert not (await raw.execute({"command": "direct"})).success
+    assert not (await coordinator.get("tools", "captured").execute({"command": "wrapped"})).success
+    prior_guard.assert_not_awaited()
+    assert not raw.calls
+    consent.return_value = True
+    result = await wrapper.execute({"command": "allowed"})
+    assert result.success and result.output == "executed"
+    assert raw.calls == [{"command": "allowed"}]
+    prior_guard.assert_awaited_once_with({"command": "allowed"})
+    assert host_guard.await_count == 2
+    # The ordinary intercepted future-mount path shares the same idempotent guard.
+    await coordinator.mount("tools", raw, name="normal")
+    assert raw.execute is executor
+    await coordinator.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_executor_capability_refuses_immutable_tool_before_host_registration():
+    class ImmutableTool:
+        __slots__ = ()
+        name = "immutable"
+
+        async def execute(self, args):
+            raise AssertionError("An unsupported executor must not run")
+
+    coordinator = ModuleCoordinator()
+    policy, entry, _, consent, _ = await policy_fixture(ready=False)
+    await install_policy(coordinator, policy, lambda tool, args: ToolEffect("execute"))
+    guard_executor = coordinator.get_capability("mcp.skills_guard_executor")
+    assert callable(guard_executor)
+    with pytest.raises(PermissionError, match="concrete executor"):
+        guard_executor(ImmutableTool())
+    with pytest.raises(PermissionError, match="enforcement"):
+        await activate(policy, entry)
+    assert not coordinator.get("tools")
+    consent.assert_not_awaited()
+    await coordinator.cleanup()
+
+
+@pytest.mark.asyncio
 async def test_cached_companion_disclosure_checks_origin_without_wire_call():
     from amplifier_module_tool_skills.mcp_skills import MCPSkills
     from test_mcp_skills import Client
