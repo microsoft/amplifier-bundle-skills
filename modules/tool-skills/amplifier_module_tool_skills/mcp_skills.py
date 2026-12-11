@@ -197,6 +197,8 @@ class SkillEntry:
 
     def directory(self, reference: str = "") -> list[dict[str, str]]:
         """Static manifests are complete; do not extend them from live listings."""
+        if not isinstance(reference, str):
+            raise SkillSourceError("Directory reference must be a string")
         directory = self.root if reference in {"", ".", "./"} else self.resolve(reference.rstrip("/"))
         parts = _uri(directory)
         prefix = parts.path + "/"
@@ -283,7 +285,7 @@ def complete_result(value: Any) -> dict[str, Any]:
         raise SkillSourceError("Skills operations require a complete MCP result")
     if type(value.get("ttlMs")) is not int or value["ttlMs"] < 0:
         raise SkillSourceError("MCP skills result requires a nonnegative ttlMs")
-    if value.get("cacheScope") not in {"public", "private"}:
+    if not isinstance(value.get("cacheScope"), str) or value["cacheScope"] not in {"public", "private"}:
         raise SkillSourceError("MCP skills result requires public/private cacheScope")
     return value
 
@@ -377,7 +379,7 @@ class MCPSkills:
         client = clients.get(server) if isinstance(clients, Mapping) else None
         if client is None:
             raise SkillSourceError(f"MCP skill source {server!r} is disconnected or unavailable")
-        if client.skills_supported is not True:
+        if getattr(client, "skills_supported", None) is not True:
             raise UnsupportedSkills(f"Server {server!r} does not declare the official Skills extension and resources capability")
         return client
 
@@ -410,7 +412,7 @@ class MCPSkills:
         if policy is not None:
             await policy.observe(entry.server, entry.wire(), entry.binding)
         self.entries[entry.key] = entry
-        self.fresh_until[entry.key] = time.monotonic() + ttl_ms / 1000
+        self.fresh_until[entry.key] = time.monotonic() + min(ttl_ms, 86_400_000) / 1000
 
     async def _invalidate(self, entry: SkillEntry) -> None:
         self.invalidated.add(entry.key)
@@ -515,7 +517,7 @@ class MCPSkills:
         # ttlMs=0 forbids storing the response, not size/digest verification.
         if result["ttlMs"] > 0:
             self.cache[key] = (data, mime)
-            self.cache_expiry[key] = time.monotonic() + result["ttlMs"] / 1000
+            self.cache_expiry[key] = time.monotonic() + min(result["ttlMs"], 86_400_000) / 1000
         return data, mime
 
     async def load(

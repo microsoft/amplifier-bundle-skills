@@ -321,6 +321,7 @@ def test_maximum_normative_manifest_and_file_size_accepted():
 @pytest.mark.parametrize("result", [
     {}, {"resultType": "input_required", "ttlMs": 0, "cacheScope": "public"},
     complete(ttlMs=-1), complete(ttlMs=True), complete(cacheScope="unknown"),
+    complete(cacheScope=[]), complete(cacheScope={}),
 ])
 def test_incomplete_or_invalid_cache_envelope_rejected(result):
     with pytest.raises(SkillSourceError):
@@ -521,3 +522,21 @@ async def test_direct_get_changed_entry_reenters_activation_without_second_get()
     assert client.skills_get.await_count == 2
     policy.invalidate.assert_awaited_once()
     assert policy.activate.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_malformed_companion_argument_is_actionable_not_runtime_error():
+    tool, _, _, _, _ = await mounted()
+    key = qualified_name("docs", "skill://demo/SKILL.md")
+    assert (await tool.execute({"skill_name": key})).success
+    result = await tool.execute({"skill_name": key, "directory": []})
+    assert not result.success and "string" in result.error["message"]
+
+
+@pytest.mark.asyncio
+async def test_oversized_ttl_hint_is_capped_without_overflow():
+    entry, files = skill_fixture()
+    tool, client, _, _, _ = await mounted([entry], files)
+    client.skills_list.return_value = complete(skills=[entry], ttlMs=10**400)
+    client.skills_read_resource.side_effect = lambda uri: {**read_result(uri, files[uri]), "ttlMs": 10**400}
+    assert (await tool.execute({"skill_name": qualified_name("docs", entry["uri"])})).success
