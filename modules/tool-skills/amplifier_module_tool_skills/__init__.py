@@ -868,6 +868,10 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
         source_str = input.get("source")
         source_summary = None
         if source_str:
+            try:
+                await self._guard_mcp_local_effect("execute", {"source": source_str})
+            except PermissionError as exc:
+                return ToolResult(success=False, error={"message": str(exc)})
             resolved_path = await self._resolve_source(source_str)
             if resolved_path is None:
                 return ToolResult(
@@ -1242,6 +1246,11 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
 
         # Emit skill loaded event (hooks-shell module listens for this to activate skill-scoped hooks)
         if self.coordinator:
+            if metadata.hooks:
+                try:
+                    await self._guard_mcp_local_effect("execute", {"skill_name": skill_name, "effect": "activate_hooks"})
+                except PermissionError as exc:
+                    return ToolResult(success=False, error={"message": str(exc)})
             await self.coordinator.hooks.emit(
                 "skill:loaded",
                 {

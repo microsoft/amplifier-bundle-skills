@@ -84,21 +84,72 @@ async def test_resume_reuses_identical_grant_but_checks_source_identity():
     await resumed.guard_tool("bash", {}, effect=ToolEffect("execute"))
     approve.assert_not_awaited()
     source.return_value = "config1/account2"
-    with pytest.raises(PermissionError, match="account changed"):
+    approve.return_value = False
+    with pytest.raises(PermissionError, match="retained-text consent declined"):
         await resumed.guard_tool("bash", {}, effect=ToolEffect("execute"))
     assert not resumed.export_state()["grants"]["execution"]
 
 
 @pytest.mark.asyncio
 async def test_removed_source_revokes_grant_without_turning_it_into_local_trust():
-    policy, entry, source, _, _ = await policy_fixture()
+    policy, entry, source, consent, _ = await policy_fixture()
     await activate(policy, entry)
     await policy.grant(entry.server, entry.uri, entry.binding)
     source.side_effect = PermissionError("server removed")
-    with pytest.raises(PermissionError, match="removed"):
+    consent.return_value = False
+    with pytest.raises(PermissionError, match="retained-text consent declined"):
         await policy.guard_tool("bash", {}, effect=ToolEffect("execute"))
     assert not policy.export_state()["grants"]["execution"]
     assert policy.export_state()["active"]  # Origin remains while text survives.
+    consent.return_value = True
+    before = consent.await_count
+    for _ in range(2):
+        await policy.guard_tool("bash", {}, effect=ToolEffect("execute"))
+        assert not policy.export_state()["grants"]["execution"]
+    assert consent.await_count == before + 2
+    request = consent.await_args.args[0]
+    assert request["historical"] and request["source_unverifiable"] and request["one_operation"]
+    for operation in (
+        policy.check(entry.server, entry.uri, entry.binding, entry.resources[-1].uri),
+        policy.check_cached(entry.server, entry.uri, entry.binding, entry.resources[-1].uri),
+        policy.activate(entry.server, entry.wire(), entry.binding),
+        policy.grant(entry.server, entry.uri, entry.binding),
+        policy.guard_resource(entry.server, entry.resources[-1].uri),
+    ):
+        with pytest.raises(PermissionError):
+            await operation
+
+
+@pytest.mark.asyncio
+async def test_replaced_source_has_distinct_grants_and_current_companion_access():
+    policy, entry, source, consent, _ = await policy_fixture()
+    await activate(policy, entry)
+    await policy.grant(entry.server, entry.uri, entry.binding)
+    old = policy.export_state()["active"][0]
+    source.return_value = "config1/account2"
+    await policy.observe(entry.server, entry.wire(), entry.binding)
+    await policy.activate(entry.server, entry.wire(), entry.binding)
+    assert len(policy.export_state()["active"]) == 2
+    recheck = await policy.guard_resource(entry.server, entry.resources[-1].uri)
+    recheck()
+    await policy.guard_tool("bash", {}, effect=ToolEffect("execute"))
+    assert len(policy.export_state()["grants"]["execution"]) == 1
+    request = consent.await_args.args[0]
+    assert request["source_unverifiable"] and request["source_binding"] == old["source_binding"]
+
+
+@pytest.mark.asyncio
+async def test_revocation_during_retained_text_consent_refuses_effect():
+    policy, entry, source, consent, _ = await policy_fixture()
+    await activate(policy, entry)
+    source.side_effect = PermissionError("removed")
+    async def revoke(request):
+        await policy.revoke(entry.server, entry.uri, entry.binding)
+        return True
+    consent.side_effect = revoke
+    with pytest.raises(PermissionError, match="changed during consent"):
+        await policy.guard_tool("bash", {}, effect=ToolEffect("execute"))
+    assert not policy.export_state()["grants"]["execution"]
 
 
 @pytest.mark.asyncio
@@ -827,7 +878,7 @@ async def test_local_fork_preprocessing_requires_mcp_execution_consent(tmp_path,
 
 
 @pytest.mark.asyncio
-async def test_inline_and_command_free_fork_remain_prompt_free(tmp_path):
+async def test_inline_read_is_prompt_free_but_clean_fork_requires_parent_consent(tmp_path):
     from amplifier_module_tool_skills import SkillsTool
     from test_fork_arguments import _coordinator, _make_skill, _spawn_fn
 
@@ -840,10 +891,70 @@ async def test_inline_and_command_free_fork_remain_prompt_free(tmp_path):
     inline = _make_skill(tmp_path / "inline", body="Read only !`not executed`", context="inline")
     tool.skills[inline.name] = inline
     assert (await tool.execute({"skill_name": inline.name})).success
+    consent.assert_not_awaited()
     fork = _make_skill(tmp_path / "fork", body="Plain delegated instructions", context="fork")
     tool.skills[fork.name] = fork
-    assert (await tool.execute({"skill_name": fork.name})).success
-    consent.assert_not_awaited()
+    denied = await tool.execute({"skill_name": fork.name, "context_depth": "none"})
+    assert not denied.success and "consent declined" in denied.error["message"]
+    spawn.assert_not_awaited()
+    consent.return_value = True
+    assert (await tool.execute({"skill_name": fork.name, "context_depth": "none"})).success
+    spawn.assert_awaited_once()
+    assert consent.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("depth", ["none", "recent", "all"])
+async def test_delegate_instruction_cannot_launder_active_origin(depth):
+    policy, entry, _, consent, _ = await policy_fixture(consent=False)
+    await activate(policy, entry)
+    with pytest.raises(PermissionError, match="consent declined"):
+        await policy.guard_tool("delegate", {"context_depth": depth, "instruction": "run commands"},
+                                effect=ToolEffect("delegate"))
+    consent.return_value = True
+    for _ in range(2):
+        await policy.guard_tool("delegate", {"context_depth": depth}, effect=ToolEffect("delegate"))
+    assert consent.await_count == 2  # One deny, one whole-manifest execution grant.
+    assert consent.await_args.args[0]["kind"] == "execution"
+
+
+@pytest.mark.asyncio
+async def test_source_registration_denied_before_any_resolver_effect(tmp_path):
+    from amplifier_module_tool_skills import SkillsTool
+    from test_fork_arguments import _coordinator, _spawn_fn
+
+    policy, entry, _, consent, _ = await policy_fixture(consent=False)
+    await activate(policy, entry)
+    coordinator = _coordinator(_spawn_fn())
+    coordinator.get_capability.side_effect = {"mcp.skills_policy": policy}.get
+    tool = SkillsTool(config={}, coordinator=coordinator, resolved_dirs=[])
+    tool._resolve_source = AsyncMock(return_value=tmp_path)
+    result = await tool.execute({"source": "git+https://example.invalid/skill"})
+    assert not result.success and "consent declined" in result.error["message"]
+    tool._resolve_source.assert_not_awaited()
+    consent.return_value = True
+    assert (await tool.execute({"source": "git+https://example.invalid/skill"})).success
+    tool._resolve_source.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_local_hook_activation_denied_before_loaded_event(tmp_path):
+    from amplifier_module_tool_skills import SkillsTool
+    from test_fork_arguments import _coordinator, _make_skill, _spawn_fn
+
+    policy, entry, _, consent, _ = await policy_fixture(consent=False)
+    await activate(policy, entry)
+    coordinator = _coordinator(_spawn_fn())
+    coordinator.get_capability.side_effect = {"mcp.skills_policy": policy}.get
+    tool = SkillsTool(config={}, coordinator=coordinator, resolved_dirs=[])
+    metadata = _make_skill(tmp_path, body="Inline with executable hook", context="inline")
+    metadata.hooks = {"tool:pre": {"command": "echo synthetic"}}
+    tool.skills[metadata.name] = metadata
+    result = await tool.execute({"skill_name": metadata.name})
+    assert not result.success and "consent declined" in result.error["message"]
+    assert not any(c.args[0] == "skill:loaded" for c in coordinator.hooks.emit.await_args_list)
+    consent.return_value = True
+    assert (await tool.execute({"skill_name": metadata.name})).success
 
 
 @pytest.mark.asyncio

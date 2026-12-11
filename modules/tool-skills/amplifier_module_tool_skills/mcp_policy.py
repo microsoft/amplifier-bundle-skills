@@ -24,6 +24,10 @@ EXECUTOR_GUARD_CAPABILITY = "mcp.skills_guard_executor"
 INSTALLATION_CAPABILITY = "mcp.skills_enforcement"
 
 
+class SourceUnavailable(PermissionError):
+    """The held text survives, but its live source cannot be verified."""
+
+
 @dataclass(frozen=True)
 class ToolEffect:
     """Trusted host classification, NEVER read from model-supplied effect flags.
@@ -299,16 +303,16 @@ class SkillPolicy:
             raise PermissionError("MCP skill changed or its grant was revoked; refresh and explicitly approve the current skill")
         try:
             source_binding = await self._source(scope.entry)
-        except (PermissionError, ValueError):
+        except (PermissionError, ValueError) as exc:
             async with self._authority.lock:
                 self._revoke(scope)
                 await self._persist()
-            raise
+            raise SourceUnavailable("MCP skill source is no longer verifiable; retained text has no current grant") from exc
         if source_binding != scope.source_binding:
             async with self._authority.lock:
                 self._revoke(scope)
                 await self._persist()
-            raise PermissionError("MCP skill connection/account changed; refresh it and approve its current origin")
+            raise SourceUnavailable("MCP skill connection/account changed; refresh it and approve its current origin")
         current = self._authority.observed.get((scope.entry.server, scope.entry.uri))
         if current is None or (not historical and current.key != scope.key) or (not allow_revoked and scope.key in self._authority.revoked):
             raise PermissionError("MCP skill permissions changed while validating its source")
@@ -446,16 +450,42 @@ class SkillPolicy:
         if effect.kind == "delegate":
             if not self._children_enforced:
                 raise PermissionError("MCP skill origin cannot cross an unguarded child boundary; install the host's child adapter")
-            return
+            # Even a clean child receives model-authored instructions which can
+            # relay active skill text. Authorize that delegation here; do not
+            # falsify the host's separate actual context-transfer witness.
         # No reliable model-command attribution exists: while skill text is in
         # context, execution requires explicit skill consent. This does NOT
         # disable unrelated tools or add per-command prompts once granted.
         scopes = tuple(self._active.values())
+        unverifiable = []
         for scope in scopes:
-            await self._approve("execution", scope, tool_name=tool_name)
+            try:
+                await self._approve("execution", scope, tool_name=tool_name)
+            except SourceUnavailable:
+                unverifiable.append(scope)
+        # Historical text cannot be erased from context, but a departed source
+        # need not permanently disable unrelated work. Explicit human consent
+        # covers only this guarded operation, never persisted source authority.
+        one_operation = set()
+        async with self._authority.consent_lock:
+            revision = self._authority.revision
+            for scope in unverifiable:
+                if scope.key not in self._active:
+                    raise PermissionError("MCP skill context changed before retained-text consent")
+                accepted = await self._consent(
+                    "execution", scope, tool_name=tool_name, historical=True,
+                    source_unverifiable=True, one_operation=True,
+                )
+                self._ready()
+                if revision != self._authority.revision:
+                    raise PermissionError("MCP skill permissions changed during consent")
+                if not accepted:
+                    raise PermissionError("MCP skill retained-text consent declined; no execution occurred")
+                one_operation.add(scope.key)
         if {scope.key for scope in scopes} != set(self._active) or any(
-            scope.key not in self._authority.grants["execution"]
-            or scope.key in self._authority.revoked for scope in scopes
+            scope.key not in one_operation and (
+                scope.key not in self._authority.grants["execution"]
+                or scope.key in self._authority.revoked) for scope in scopes
         ):
             raise PermissionError("MCP skill permissions changed before tool execution")
         self._ready()
@@ -505,7 +535,13 @@ class SkillPolicy:
                 await self._current(observed_root, allow_revoked=True)
                 recheck()
                 return recheck
-            for scope in same_origin_scopes:
+            # Prefer the currently observed origin to an old held scope with
+            # the same companion URI. Never substitute it for an old cached
+            # disclosure: check/check_cached still require their exact scope.
+            current = self._authority.observed
+            ordered = sorted(same_origin_scopes, key=lambda s:
+                             current.get((s.entry.server, s.entry.uri)) is not s)
+            for scope in ordered:
                 if any(resource.uri == uri for resource in scope.entry.resources):
                     await self._current(scope, allow_revoked=True, historical=True)
                     recheck()

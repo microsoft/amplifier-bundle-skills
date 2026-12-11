@@ -356,10 +356,22 @@ need the execution gate. Safe reads remain usable without execution consent.
 While remote instructions remain in context, ambiguous command attribution
 cannot bypass consent: the host presents a scoped approval or an actionable
 decline, not a silent global tool shutdown.
+If an active origin can no longer be verified, its reusable grants remain revoked.
+An explicit human `source_unverifiable`/`one_operation` decision may authorize one
+guarded execution under the retained text. It is not persisted as a grant and
+does not restore source access, activate replacement content, or permit old
+companion reads. The next execution asks again. Revocation or another authority
+change during that decision refuses the operation. A newly loaded current origin
+has its own grants and may provide its own companions without erasing old text.
 The shared local-fork path additionally checks the current policy immediately
 before each shell-preprocessing command and before child dispatch; classifying
 `load_skill` as a read cannot bypass these internal execution checks. Ordinary
-inline loads and command-free forks do not request code-execution consent.
+inline reads remain prompt-free; delegation (including command-free clean forks),
+source fetching/registration and activation of local hooks require the active
+remote origin's execution consent. A model-authored child instruction can relay
+remote instructions even when no parent history is copied. This parent-side
+execution gate does not change a clean child's actual context-transfer witness
+or grant it inherited permissions.
 Local forks also supply producer-owned `session_metadata.context_inherited`,
 always a boolean derived from the actual filtered messages embedded in the
 instruction, not from arguments or requested depth alone. Hosts must consume
