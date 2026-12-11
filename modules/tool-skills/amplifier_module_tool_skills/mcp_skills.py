@@ -585,7 +585,7 @@ class MCPSkills:
                     # No new catalog/metadata is published until all pages pass.
                     await self._observe(entry, page["ttlMs"], publish=False)
                     staged[entry.key] = entry
-                except SkillSourceError as exc:
+                except SkillSourceError:
                     if isinstance(raw, dict) and isinstance(raw.get("uri"), str):
                         prior = self.entries.get(qualified_name(server, raw["uri"]))
                         if prior is not None:
