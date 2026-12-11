@@ -146,6 +146,121 @@ so a provisional lower-priority skill cannot activate hooks. Explicit sources
 that fail do not silently enable default directories. Defaults apply when no
 sources are configured.
 
+### Official MCP-distributed skills
+
+An embedding host can compose the official
+[`io.modelcontextprotocol/skills` Beta extension](https://github.com/modelcontextprotocol/ext-skills/blob/c040fe23ec084fbb540390f994a50c8c75e72f7b/specification/beta/skills.mdx)
+through its **existing** MCP connections. Add an explicit source alongside
+filesystem, Git and namespace sources:
+
+```yaml
+tools:
+  - module: tool-skills
+    config:
+      skills:
+        - .amplifier/skills
+        - "@mybundle:skills"
+        - type: mcp
+          server: docs
+```
+
+`server` is the host-assigned connection identity, not the remote server's
+self-reported name. Connection configuration, account authorization, source
+admission and child propagation belong to the host. This module opens no
+connection, imports no MCP client and depends on no particular application.
+It does not register arbitrary MCP sources through the model-facing `source`
+argument.
+
+The source builds metadata from `skills/list` without downloading any file.
+Every remote identifier includes both origins:
+`mcp://<percent-encoded-server>/<percent-encoded-full-SKILL.md-URI>`.
+Use the exact identifier from `load_skill(list=true)` or the visible catalog.
+Same-named local skills keep their existing precedence; remote names never
+substitute for local names or skills from another server.
+
+```text
+load_skill(server="docs", uri="skill://demo/SKILL.md")
+load_skill(skill_name="<exact remote identifier>", resource="references/help.md")
+load_skill(skill_name="<exact remote identifier>", directory="references")
+load_skill(skill_name="<exact remote identifier>", refresh=true)
+load_skill(list=true, refresh=true)
+```
+
+Direct `server` + `uri` loading calls `skills/get`, including skills omitted
+from an empty or partial listing. A URI scheme alone never establishes a skill.
+Files are fetched only on load/read. Each read verifies raw-byte length and
+SHA-256; `SKILL.md` additionally verifies the entire parsed frontmatter.
+Companions are restricted to the held complete manifest. Directory listings are
+derived from that manifest, a permitted Beta behavior; no unadvertised
+`resources/directory/read` call or newly listed file can enlarge it.
+
+The implementation accepts the normative 512 resources/16 MiB per-skill limits.
+Dynamic manifests are explicitly unsupported, as the Beta permits. Unsupported
+extensions and malformed entries appear in source diagnostics; other sources
+remain usable, without substituting an ordinary resource reader for Skills.
+Refresh fetches the current manifest and revokes content-bound permissions if
+its resources or frontmatter changed. Integrity failures return no content.
+Digests establish consistency, **not trust in the server**.
+
+MCP results always identify the server and resource URI. They have no
+`skill_directory`: use `load_skill` for companions, not `read_file`. The cache
+is session-private memory, keyed by server, skill URI, manifest binding and file
+URI, and rehashed on every use. No remote bytes are written into filesystem
+skill discovery paths. Disconnect/removal cannot turn cached bytes into local
+skills. Binary companions are returned as verified base64 with origin metadata;
+nested `SKILL.md` files read as companions remain data, never activation.
+When a nested file contains relative references, pass its returned
+`reference_base` as `relative_to` on the next resource read. This resolves the
+reference against that nested directory without activating the nested skill.
+Resource TTLs expire independently of held manifest integrity. Explicit catalog
+refresh retries unavailable sources; discovery has a whole-operation deadline,
+not an unbounded loop of individually timed requests.
+
+Remote frontmatter is preserved for inspection and equality checks, but hooks,
+shell preprocessing, model/fork selection and `allowed-tools` are not executed
+or treated as permission grants. The host must enforce the Beta's per-skill
+code-execution approval, per-call cross-server resource approval, and fresh
+nested-skill activation consent. Ordinary discovery and safe same-skill reads
+do not acquire an extra approval workflow here.
+
+#### Embedding interface
+
+Before first provider request/use, supply these coordinator capabilities:
+
+* `mcp.skills_clients`: a mapping from selected host server IDs to existing
+  clients/proxies. Each has `skills_supported: bool`,
+  `async skills_list(*, cursor=None)`, `async skills_get(uri)`,
+  `async skills_read_resource(uri)`, and optionally
+  `async skills_directory_read(uri, *, cursor=None)`. Results preserve the
+  official wire dictionaries, including `resultType`, `ttlMs`, `cacheScope`
+  and raw text/blob content. The transport owner supplies mandatory request
+  metadata and negotiates extension/resources capabilities.
+* `mcp.skills_policy`: asynchronous `observe(server, entry, binding)`,
+  `activate(server, entry, binding)`,
+  `check(server, skill_uri, binding, resource_uri)`, and
+  `invalidate(server, skill_uri, binding)`. `entry` is the full official manifest;
+  `binding` is `SkillEntry.binding`. Policy methods return `None` on success or
+  raise an actionable `PermissionError`/`ValueError`. A missing policy allows
+  metadata discovery but refuses activation.
+
+`observe` does not prompt; it notices changed content-bound approvals.
+`check` admits reads from an observed manifest, including the initial read before
+activation, and applies current authorization even for cached bytes.
+After byte/frontmatter verification, `activate` establishes acting-window
+execution/resource controls before content can enter model context.
+`invalidate` revokes the old binding. Hosts validate entries and
+bindings against their own connection/account/session records rather than
+trusting a worker-supplied grant. They can reuse `parse_entry`/`SkillEntry.binding`
+from this module rather than implement a second manifest parser.
+
+The acting window cannot end at invocation return or a model-requested unload:
+it lasts at least until the skill leaves model context. Hosts retain all active
+origins, propagate them when context is inherited by a child, and retire them
+only when context removal is known. Retaining the set for the session lifetime
+is the conservative permitted alternative. Cache cleanup does not end that
+window. Native and application-specific bridge enforcement must be qualified
+with their owning modules; fixture loader tests alone do not prove that boundary.
+
 ### Global Configuration (Recommended)
 
 Add to `~/.amplifier/settings.yaml` to make skills available to **all bundles**:

@@ -59,7 +59,7 @@ class SkillMetadata:
 
     name: str
     description: str
-    path: Path
+    path: Path | None  # MCP content stays origin-scoped, never a filesystem skill.
     source: str  # Which directory/source this came from
     version: str | None = None
     license: str | None = None
@@ -82,6 +82,7 @@ class SkillMetadata:
     auto_load: bool = False  # Emit skill:loaded at mount time (for hook-bearing skills)
     argument_hint: str | None = None  # Display hint for user-invocable command arguments
     completion_spec: dict[str, Any] | None = None  # Parsed amplifier.completions sidecar
+    origin: dict[str, str] | None = None  # Host-assigned server identity + skill URI
 
 
 def _parse_argument_hint(frontmatter: dict[str, Any], skill_path: Path) -> str | None:
