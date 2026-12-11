@@ -884,6 +884,46 @@ The module applies defense-in-depth hardening for skill execution:
 - **HTTPS-only for remote sources** — Plain HTTP git URLs are rejected
 - **Symlink boundary checking** — Skill file access is confined to the repository root boundary
 
+### Runtime skill hooks
+
+Hooks from sources registered through `load_skill(source=...)` require a
+host-owned activation decision, whether the selector is local, a bundle
+namespace, or a Git URL. Registering or reading knowledge alone does not request
+approval. Skill frontmatter and model arguments cannot grant hook authorization.
+
+Activation uses the existing `coordinator.approval_system.request_approval`
+interface with options `allow` / `deny`, a 60-second timeout, and default `deny`.
+Only the exact `allow` response authorizes activation. The host may apply
+applicable existing user delegation; this module does not mandate a new human
+checkpoint or implement the host's delegation policy.
+
+Decisions are cached only in this tool's session, for the exact skill name,
+original source selector, resolved skill directory, and canonical hook
+configuration (including events, matchers, commands and prompts). Changed scope
+requires another decision. Refusal, an unavailable approval system, errors, or
+unexpected responses leave the skill text usable and expose `hooks_authorized`
+and `hooks_status` in the result. Repeated identical refusals do not prompt again
+in that session. Existing hooks for that skill name are unloaded before a
+runtime activation attempt; refused events contain no executable hook config.
+Both explicit loading and the auto-load path use this boundary. Registering a
+runtime source alone does not newly trigger auto-loading.
+
+Events add producer-owned `provenance` (`selector`, `registration`) and a literal
+boolean `hooks_authorized`. Hook configurations are detached copies so consumer
+path expansion cannot mutate the authorized metadata. Preprocessing `trusted`
+and MCP `origin` retain their separate meanings: hook authorization does not
+enable remote shell preprocessing or bypass the MCP acting-window policy.
+
+**Compatibility scope:** Configured/default source hooks, including configured
+Git sources, retain the legacy composition policy without a new approval
+requirement. They are not independently authorization-verified by this change.
+Older consumers are protected by producer-side filtering and unload events.
+Older producers omit the new decision; consumers may retain legacy behavior,
+which is not covered by this runtime-authorization guarantee. This boundary is
+not a sandbox, does not detect every way files enter a configured directory, and
+does not bind external script bytes beyond the exact configured command/path.
+Hosts remain responsible for their approval adapter and applicable delegation.
+
 ## auto_load
 
 Skills with `auto-load: true` (or `auto_load: true`) in their frontmatter activate automatically when the skills module mounts. This enables always-on, hook-based quality gates that run without explicit user invocation.
