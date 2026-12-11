@@ -7,6 +7,7 @@ Put hook-shell on PYTHONPATH to include the real new-consumer pairing.
 import asyncio
 import copy
 import json
+from enum import StrEnum
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -126,7 +127,7 @@ async def test_runtime_sources_require_host_decision(tmp_path, source, response)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["missing", "error", "timeout", True, None, "ALLOW", "approve", "deny"])
-async def test_refusal_fails_only_hooks_and_caches_decision(tmp_path, failure):
+async def test_refusal_fails_only_hooks_and_caches_explicit_decision(tmp_path, failure):
     make_skill(tmp_path)
     old = LegacyConsumer()
     old.active["probe"] = {"old": "must not survive"}
@@ -142,9 +143,133 @@ async def test_refusal_fails_only_hooks_and_caches_decision(tmp_path, failure):
         assert result.output["hooks_status"] != "authorized"
         assert last_loaded(coordinator)["hooks"] is None
         assert not old.active
-    assert ask.await_count == (0 if failure == "missing" else 1)
+    assert ask.await_count == (0 if failure == "missing" else 1 if failure == "deny" else 2)
     relevant = [event for event, _ in coordinator.events if event.startswith("skill:")]
     assert relevant == ["skill:unloaded", "skill:loaded"] * 2
+
+
+@pytest.mark.asyncio
+async def test_transient_failure_can_recover_on_explicit_load(tmp_path):
+    make_skill(tmp_path)
+    consumer = LegacyConsumer()
+    tool, coordinator = await runtime_tool(tmp_path, consumer=consumer)
+    ask = coordinator.approval_system.request_approval
+    ask.side_effect = RuntimeError("temporarily unavailable")
+    assert not (await tool.execute({"skill_name": "probe"})).output["hooks_authorized"]
+    ask.side_effect = None
+    ask.return_value = "allow"
+    assert (await tool.execute({"skill_name": "probe"})).output["hooks_authorized"]
+    assert "probe" in consumer.active
+    assert ask.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_cancellation_does_not_cache_or_activate(tmp_path):
+    make_skill(tmp_path)
+    consumer = LegacyConsumer()
+    tool, coordinator = await runtime_tool(tmp_path, consumer=consumer)
+    waiting = asyncio.Event()
+
+    async def wait_for_decision(**kwargs):
+        waiting.set()
+        await asyncio.Future()
+
+    ask = coordinator.approval_system.request_approval
+    ask.side_effect = wait_for_decision
+    task = asyncio.create_task(tool.execute({"skill_name": "probe"}))
+    await waiting.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not consumer.active
+    assert not tool._hook_decisions
+    ask.side_effect = None
+    ask.return_value = "allow"
+    assert (await tool.execute({"skill_name": "probe"})).output["hooks_authorized"]
+
+
+@pytest.mark.asyncio
+async def test_missing_adapter_can_appear_on_explicit_retry(tmp_path):
+    make_skill(tmp_path)
+    consumer = LegacyConsumer()
+    tool, coordinator = await runtime_tool(tmp_path, consumer=consumer)
+    adapter = coordinator.approval_system
+    coordinator.approval_system = None
+    first = await tool.execute({"skill_name": "probe"})
+    assert first.success and first.output["hooks_status"] == "unavailable"
+    assert not consumer.active and not tool._hook_decisions
+    coordinator.approval_system = adapter
+    second = await tool.execute({"skill_name": "probe"})
+    assert second.success and second.output["hooks_status"] == "authorized"
+    assert consumer.active
+    adapter.request_approval.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_unrelated_requests_do_not_share_an_approval_lock(tmp_path):
+    first_root, second_root = tmp_path / "first", tmp_path / "second"
+    make_skill(first_root)
+    make_skill(second_root)
+    tool, coordinator = await runtime_tool(first_root)
+    tool._resolve_source.return_value = second_root
+    # A distinct source and name are a different authorization scope.
+    skill = second_root / "probe" / "SKILL.md"
+    skill.write_text(skill.read_text().replace("name: probe", "name: second"))
+    assert (await tool.execute({"source": str(second_root)})).success
+    waiting, release = asyncio.Event(), asyncio.Event()
+
+    async def decide(**kwargs):
+        scope = json.loads(kwargs["prompt"].split("\n", 1)[1])
+        if scope["skill_name"] == "probe":
+            waiting.set()
+            await release.wait()
+        return "allow"
+
+    coordinator.approval_system.request_approval.side_effect = decide
+    first = asyncio.create_task(tool.execute({"skill_name": "probe"}))
+    try:
+        await asyncio.wait_for(waiting.wait(), 1)
+        second = await asyncio.wait_for(tool.execute({"skill_name": "second"}), 1)
+        assert second.success and second.output["hooks_authorized"] is True
+        assert not first.done()
+    finally:
+        release.set()
+        await first
+
+
+@pytest.mark.asyncio
+async def test_configured_discovery_is_a_snapshot_not_a_live_rescan(tmp_path):
+    coordinator = Coordinator(response="deny")
+    await mount(coordinator, {"skills": [str(tmp_path)], "visibility": {"enabled": False}})
+    tool = coordinator.mounted_tools["load_skill"]
+    # Models may write ordinary files, but doing so does not edit the catalog.
+    make_skill(tmp_path)
+    result = await tool.execute({"skill_name": "probe"})
+    assert not result.success and "probe" not in tool.skills
+    assert not any(event == "skill:loaded" for event, _ in coordinator.events)
+    coordinator.approval_system.request_approval.assert_not_awaited()
+    assert (await tool.execute({"source": str(tmp_path)})).success
+    result = await tool.execute({"skill_name": "probe"})
+    assert result.success and result.output["hooks_authorized"] is False
+    assert last_loaded(coordinator)["provenance"]["registration"] == "runtime"
+
+
+class DecisionEnum(StrEnum):
+    ALLOW = "allow"
+
+
+class DecisionString(str):
+    pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", [DecisionEnum.ALLOW, DecisionString("allow")])
+async def test_non_plain_string_reply_is_not_an_authorization(tmp_path, reply):
+    make_skill(tmp_path)
+    tool, coordinator = await runtime_tool(tmp_path, response=reply)
+    result = await tool.execute({"skill_name": "probe"})
+    assert result.success and result.output["hooks_status"] == "unrecognized_response"
+    assert last_loaded(coordinator)["hooks"] is None and not tool._hook_decisions
 
 
 @pytest.mark.asyncio

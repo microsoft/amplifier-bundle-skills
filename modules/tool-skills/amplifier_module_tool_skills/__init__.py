@@ -394,6 +394,7 @@ async def mount(
                 logger.debug(f"Emitted skill:unloaded for {skill_name}")
         tool.loaded_skills.clear()
         tool._hook_decisions.clear()
+        tool._hook_decision_locks.clear()
         tool._hook_generations.clear()
         tool._emitted_hook_skills.clear()
         if tool._mcp is not None:
@@ -547,7 +548,7 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
         self.loaded_skills: set[str] = set()  # Track which skills have been loaded
         # Session-local exact activation decisions; never restored from model data.
         self._hook_decisions: dict[str, tuple[bool, str]] = {}
-        self._hook_decision_lock = asyncio.Lock()
+        self._hook_decision_locks: dict[str, asyncio.Lock] = {}
         self._hook_generations: dict[str, int] = {}
         self._emitted_hook_skills: set[str] = set()
         # Set to True by mount() when running inside a forked skill sub-session.
@@ -830,7 +831,9 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
                 snapshot = json.loads(request)
                 hooks = snapshot["hooks"]
                 skill_directory = snapshot["skill_directory"]
-                async with self._hook_decision_lock:
+                # Unrelated skills must not wait behind another skill's prompt.
+                lock = self._hook_decision_locks.setdefault(request, asyncio.Lock())
+                async with lock:
                     if request not in self._hook_decisions:
                         approval = getattr(self.coordinator, "approval_system", None)
                         ask = getattr(approval, "request_approval", None)
@@ -842,13 +845,16 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
                                             "Authorize activation of these exact runtime skill hooks "
                                             "for the remainder of this session? This is separate "
                                             "from loading the skill text. The host may apply "
-                                            "existing applicable user delegation.\n" + request
+                                            "existing applicable user delegation. Authorization "
+                                            "covers the hook configuration, not mutable files "
+                                            "referenced by its commands.\n" + request
                                         ),
                                         options=["allow", "deny"],
                                         timeout=60.0,
                                         default="deny",
                                     ),
-                                    timeout=60.0,
+                                    # Let the adapter apply its own default first.
+                                    timeout=65.0,
                                 )
                                 authorized = type(response) is str and response == "allow"
                                 status = "authorized" if authorized else "denied"
@@ -856,8 +862,12 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
                                     status = "unrecognized_response"
                             except Exception:  # Host failure must not disable text loading.
                                 authorized, status = False, "approval_error"
-                        self._hook_decisions[request] = (authorized, status)
-                    authorized, status = self._hook_decisions[request]
+                        # An absent/broken adapter is not a durable refusal.
+                        # Explicit later loads may retry without a session restart.
+                        if status in ("authorized", "denied"):
+                            self._hook_decisions[request] = (authorized, status)
+                    else:
+                        authorized, status = self._hook_decisions[request]
                 # An awaited host decision is not authority for mutated content.
                 if (
                     metadata.hook_registration != registration
