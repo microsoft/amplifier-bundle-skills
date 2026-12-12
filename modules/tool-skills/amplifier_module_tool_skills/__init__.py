@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 import logging
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
@@ -53,11 +54,15 @@ class _SourceSlot:
     source: str | dict[str, str]
     path: Path | None = None
     skills: dict[str, SkillMetadata] = field(default_factory=dict)
+    registration: str = "configured"
 
     def discover(self) -> None:
         if self.path is None:
             return
         self.skills = discover_skills(self.path)
+        for metadata in self.skills.values():
+            metadata.hook_registration = self.registration
+            metadata.hook_source_selector = self.source if isinstance(self.source, str) else None
         if isinstance(self.source, str) and is_remote_source(self.source):
             for metadata in self.skills.values():
                 metadata.source = self.source
@@ -388,6 +393,10 @@ async def mount(
                 )
                 logger.debug(f"Emitted skill:unloaded for {skill_name}")
         tool.loaded_skills.clear()
+        tool._hook_decisions.clear()
+        tool._hook_decision_locks.clear()
+        tool._hook_generations.clear()
+        tool._emitted_hook_skills.clear()
         if tool._mcp is not None:
             # Acting-window enforcement belongs to the host, not this cache.
             # Cleanup must not revoke that enforcement while context survives.
@@ -537,6 +546,11 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
         self.config = config
         self.coordinator = coordinator
         self.loaded_skills: set[str] = set()  # Track which skills have been loaded
+        # Session-local exact activation decisions; never restored from model data.
+        self._hook_decisions: dict[str, tuple[bool, str]] = {}
+        self._hook_decision_locks: dict[str, asyncio.Lock] = {}
+        self._hook_generations: dict[str, int] = {}
+        self._emitted_hook_skills: set[str] = set()
         # Set to True by mount() when running inside a forked skill sub-session.
         # Prevents fork-from-fork infinite recursion.
         self._is_forked_session: bool = False
@@ -754,23 +768,145 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
             if not body:
                 continue
             self.loaded_skills.add(name)
+            await self._emit_skill_loaded(name, metadata, len(body), auto_loaded=True)
+
+    @staticmethod
+    def _hook_request(skill_name: str, metadata: SkillMetadata) -> str:
+        """Canonical exact activation scope, including every event/matcher/hook."""
+        return json.dumps(
+            {
+                "skill_name": skill_name,
+                "source": metadata.hook_source_selector or metadata.source,
+                "skill_directory": str(metadata.path.parent.resolve()),
+                "hooks": metadata.hooks,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+
+    async def _emit_skill_loaded(
+        self,
+        skill_name: str,
+        metadata: SkillMetadata,
+        content_length: int,
+        *,
+        auto_loaded: bool = False,
+        guard_effect: bool = False,
+    ) -> dict[str, Any]:
+        """Admit runtime hooks before emission, including to legacy consumers.
+
+        Configured/default composition keeps its existing policy. ``trusted``
+        remains a preprocessing flag; MCP ``origin`` is not repurposed here.
+        """
+        generation = self._hook_generations.get(skill_name, 0) + 1
+        self._hook_generations[skill_name] = generation
+        registration = metadata.hook_registration
+        provenance = {
+            "selector": metadata.hook_source_selector or metadata.source,
+            "registration": registration,
+        }
+        # Clear first: even an old consumer must not retain an earlier grant
+        # while a replacement is awaiting authorization or is refused.
+        if self.coordinator and (
+            skill_name in self._emitted_hook_skills
+            or (registration == "runtime" and metadata.hooks)
+        ):
+            self._emitted_hook_skills.discard(skill_name)
+            await self.coordinator.hooks.emit("skill:unloaded", {"skill_name": skill_name})
+        if guard_effect and metadata.hooks:
+            # Preserve the independent existing MCP acting-window check.
+            await self._guard_mcp_local_effect(
+                "execute", {"skill_name": skill_name, "effect": "activate_hooks"}
+            )
+
+        hooks = copy.deepcopy(metadata.hooks)
+        skill_directory = str(metadata.path.parent)
+        authorized, status = True, "configured_composition" if hooks else "not_requested"
+        if hooks and registration == "runtime":
+            authorized, status = False, "unavailable"
+            try:
+                request = self._hook_request(skill_name, metadata)
+                # Round-trip detaches nested aliases from mutable metadata.
+                snapshot = json.loads(request)
+                hooks = snapshot["hooks"]
+                skill_directory = snapshot["skill_directory"]
+                # Unrelated skills must not wait behind another skill's prompt.
+                lock = self._hook_decision_locks.setdefault(request, asyncio.Lock())
+                async with lock:
+                    if request not in self._hook_decisions:
+                        approval = getattr(self.coordinator, "approval_system", None)
+                        ask = getattr(approval, "request_approval", None)
+                        if callable(ask):
+                            try:
+                                response = await asyncio.wait_for(
+                                    ask(
+                                        prompt=(
+                                            "Authorize activation of these exact runtime skill hooks "
+                                            "for the remainder of this session? This is separate "
+                                            "from loading the skill text. The host may apply "
+                                            "existing applicable user delegation. Authorization "
+                                            "covers the hook configuration, not mutable files "
+                                            "referenced by its commands.\n" + request
+                                        ),
+                                        options=["allow", "deny"],
+                                        timeout=60.0,
+                                        default="deny",
+                                    ),
+                                    # Let the adapter apply its own default first.
+                                    timeout=65.0,
+                                )
+                                authorized = type(response) is str and response == "allow"
+                                status = "authorized" if authorized else "denied"
+                                if type(response) is not str or response not in ("allow", "deny"):
+                                    status = "unrecognized_response"
+                            except Exception:  # Host failure must not disable text loading.
+                                authorized, status = False, "approval_error"
+                        # An absent/broken adapter is not a durable refusal.
+                        # Explicit later loads may retry without a session restart.
+                        if status in ("authorized", "denied"):
+                            self._hook_decisions[request] = (authorized, status)
+                    else:
+                        authorized, status = self._hook_decisions[request]
+                # An awaited host decision is not authority for mutated content.
+                if (
+                    metadata.hook_registration != registration
+                    or self._hook_request(skill_name, metadata) != request
+                ):
+                    authorized, status = False, "changed_during_authorization"
+            except (TypeError, ValueError, RecursionError):
+                authorized, status = False, "invalid_configuration"
+            except Exception:
+                authorized, status = False, "approval_error"
+        fields = {
+            "hooks": hooks if authorized else None,
+            "hooks_authorized": authorized,
+            "hooks_status": status,
+            "provenance": provenance,
+        }
+        if self._hook_generations[skill_name] != generation:
+            return {"hooks_authorized": False, "hooks_status": "superseded"}
+        if self.coordinator:
             await self.coordinator.hooks.emit(
                 "skill:loaded",
                 {
-                    "skill_name": name,
+                    "skill_name": skill_name,
                     "source": metadata.source,
-                    "content_length": len(body),
+                    "content_length": content_length,
                     "version": metadata.version,
-                    "skill_directory": str(metadata.path.parent),
-                    "hooks": metadata.hooks,
+                    "skill_directory": skill_directory,
                     "context": metadata.context,
                     "allowed_tools": metadata.allowed_tools,
                     "disable_model_invocation": metadata.disable_model_invocation,
                     "user_invocable": metadata.user_invocable,
-                    "slash_command": name,
-                    "auto_loaded": True,
+                    "slash_command": metadata.name,
+                    **fields,
+                    **({"auto_loaded": True} if auto_loaded else {}),
                 },
             )
+            if authorized and hooks:
+                self._emitted_hook_skills.add(skill_name)
+        return {"hooks_authorized": authorized, "hooks_status": status}
 
     async def _emit_source_discovered(self, slot: _SourceSlot) -> None:
         if self.coordinator:
@@ -880,6 +1016,9 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
                 )
 
             new_skills = discover_skills(resolved_path)
+            for metadata in new_skills.values():
+                metadata.hook_registration = "runtime"
+                metadata.hook_source_selector = source_str
             if is_remote_source(source_str):
                 for metadata in new_skills.values():
                     metadata.source = source_str
@@ -887,7 +1026,9 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
 
             # Retain dynamic sources across later ordered merges.
             if self._source_slots:
-                self._source_slots.append(_SourceSlot(source_str, resolved_path, new_skills))
+                self._source_slots.append(
+                    _SourceSlot(source_str, resolved_path, new_skills, registration="runtime")
+                )
             # Merge with first-match-wins: existing skills take priority
             added = []
             for name, metadata in new_skills.items():
@@ -1245,35 +1386,18 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
             )
 
         # Emit skill loaded event (hooks-shell module listens for this to activate skill-scoped hooks)
-        if self.coordinator:
-            if metadata.hooks:
-                try:
-                    await self._guard_mcp_local_effect("execute", {"skill_name": skill_name, "effect": "activate_hooks"})
-                except PermissionError as exc:
-                    return ToolResult(success=False, error={"message": str(exc)})
-            await self.coordinator.hooks.emit(
-                "skill:loaded",
-                {
-                    "skill_name": skill_name,
-                    "source": metadata.source,
-                    "content_length": len(body),
-                    "version": metadata.version,
-                    "skill_directory": str(metadata.path.parent),
-                    "hooks": metadata.hooks,  # Agent Skills-compatible hooks config (or None)
-                    # Enriched fields for hooks-shell skill-scoped hook activation
-                    "context": metadata.context,
-                    "allowed_tools": metadata.allowed_tools,
-                    "disable_model_invocation": metadata.disable_model_invocation,
-                    "user_invocable": metadata.user_invocable,
-                    "slash_command": metadata.name,
-                },
+        try:
+            hook_status = await self._emit_skill_loaded(
+                skill_name, metadata, len(body), guard_effect=True
             )
+        except PermissionError as exc:
+            return ToolResult(success=False, error={"message": str(exc)})
 
         # Fork detection: check if this skill should be executed via delegate
         if metadata.context == "fork" and self.coordinator:
             spawn_fn = self.coordinator.get_capability("session.spawn")
             if spawn_fn is not None:
-                return await self._execute_fork(
+                result = await self._execute_fork(
                     skill_name,
                     metadata,
                     body,
@@ -1282,6 +1406,9 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
                     context_scope=context_scope,
                     context_turns=context_turns,
                 )
+                if isinstance(result.output, dict):
+                    result.output.update(hook_status)
+                return result
             else:
                 logger.warning(
                     f"Fork skill '{skill_name}' loaded inline (session.spawn not available)"
@@ -1296,6 +1423,7 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
                     metadata.path.parent
                 ),  # Actual skill folder for companion files
                 "loaded_from": metadata.source,  # Source directory for context
+                **hook_status,
             },
         )
 
