@@ -17,7 +17,8 @@
 set -e
 
 SKILL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VENV_DIR="$SKILL_DIR/.venv"
+# Keep the venv outside SKILL_DIR so read-only/integrity-checked bundle installs are never mutated.
+VENV_DIR="${IMAGE_VISION_VENV_DIR:-${AMPLIFIER_HOME:-$HOME/.amplifier}/cache/image-vision/.venv}"
 IMAGE_PATH="$1"
 PROMPT="$2"
 TIMEOUT="${3:-60}"  # Default 60s timeout (bounded -- never an unbounded wait)
@@ -49,11 +50,11 @@ fi
 # bound the screenshot payload before sending (see examples/image_utils.py).
 if [ ! -d "$VENV_DIR" ]; then
     echo "First-time setup: Creating virtual environment..." >&2
-    cd "$SKILL_DIR"
-    uv venv
+    mkdir -p "$(dirname "$VENV_DIR")"
+    uv venv "$VENV_DIR"
 
     echo "Installing vision SDKs (anthropic, openai, google-genai) + pillow..." >&2
-    uv pip install anthropic openai google-genai pillow --quiet
+    uv pip install --python "$VENV_DIR/bin/python" anthropic openai google-genai pillow --quiet
 
     echo "✓ Setup complete!" >&2
     echo "" >&2
@@ -62,7 +63,7 @@ fi
 # Make sure Pillow is present even if the venv predates this change.
 if ! "$VENV_DIR/bin/python" -c "import PIL" 2>/dev/null; then
     echo "Installing pillow (required for screenshot downscaling)..." >&2
-    cd "$SKILL_DIR" && uv pip install pillow --quiet
+    uv pip install --python "$VENV_DIR/bin/python" pillow --quiet
 fi
 
 # Determine which providers are actually CONFIGURED (have an API key). We only
@@ -116,7 +117,7 @@ for PROVIDER in "${PROVIDERS[@]}"; do
     # Check/install SDK
     if ! "$VENV_DIR/bin/python" -c "$SDK_CHECK" 2>/dev/null; then
         echo "Installing $SDK_INSTALL SDK..." >&2
-        cd "$SKILL_DIR" && uv pip install "$SDK_INSTALL" --quiet
+        uv pip install --python "$VENV_DIR/bin/python" "$SDK_INSTALL" --quiet
     fi
 
     echo "Trying $PROVIDER (timeout: ${TIMEOUT}s)..." >&2
