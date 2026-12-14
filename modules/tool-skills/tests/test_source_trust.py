@@ -193,7 +193,18 @@ async def test_explicit_untrusted_metadata_blocks_even_with_local_path(tmp_path)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["direct", "parent", "symlink", "configured_cache", "source_store"])
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "direct",
+        "parent",
+        "symlink",
+        "configured_cache",
+        "source_store",
+        "mention_tilde",
+        "mention_user",
+    ],
+)
 async def test_runtime_source_pointing_into_remote_cache_is_untrusted(
     tmp_path, monkeypatch, mode
 ):
@@ -201,7 +212,9 @@ async def test_runtime_source_pointing_into_remote_cache_is_untrusted(
     monkeypatch.setenv("AMPLIFIER_HOME", str(amp_home))
     monkeypatch.delenv("AMPLIFIER_SOURCE_STORE", raising=False)
 
-    config: dict = {}
+    configured_base = tmp_path / "configured_base"
+    configured_base.mkdir()
+    config: dict = {"skills": [str(configured_base)], "visibility": {"enabled": False}}
     if mode == "configured_cache":
         cache_root = tmp_path / "custom_cache"
         config["cache_dir"] = str(cache_root)
@@ -214,17 +227,28 @@ async def test_runtime_source_pointing_into_remote_cache_is_untrusted(
     cached_repo = cache_root / "skills-deadbeef"
     _skill(cached_repo)
 
+    coordinator, capabilities, spawn = _coordinator()
     if mode == "parent":
         selector = str(amp_home / "cache")
     elif mode == "symlink":
         link = tmp_path / "local-link"
         link.symlink_to(cached_repo)
         selector = str(link)
+    elif mode == "mention_tilde":
+        selector = f"@{cached_repo}"
+        resolver = MagicMock()
+        resolver.resolve.return_value = cached_repo
+        capabilities["mention_resolver"] = resolver
+    elif mode == "mention_user":
+        selector = "@user:cache/skills/skills-deadbeef"
+        resolver = MagicMock()
+        resolver.resolve.return_value = cached_repo
+        capabilities["mention_resolver"] = resolver
     else:
         selector = str(cached_repo)
 
-    coordinator, _, spawn = _coordinator()
-    tool = SkillsTool(config, coordinator, resolved_dirs=[])
+    await mount(coordinator, config)
+    tool = coordinator.mount.await_args.args[1]
     reg = await tool.execute({"source": selector})
     assert reg.success
     result = await tool.execute({"skill_name": "probe"})
@@ -234,6 +258,25 @@ async def test_runtime_source_pointing_into_remote_cache_is_untrusted(
     assert MARKER not in spawn.await_args.kwargs["instruction"]
 
     # Re-discovering a retained runtime slot preserves untrusted classification.
-    if tool._source_slots:
-        tool._source_slots[-1].discover()
-        assert tool._source_slots[-1].skills["probe"].trusted is False
+    assert len(tool._source_slots) == 2
+    tool._source_slots[-1].discover()
+    assert tool._source_slots[-1].skills["probe"].trusted is False
+
+
+@pytest.mark.asyncio
+async def test_bundle_namespace_in_source_store_retains_authored_trust(tmp_path, monkeypatch):
+    store = tmp_path / "shared_store"
+    bundle_skills = store / "bundle-abc" / "skills"
+    _skill(bundle_skills)
+    monkeypatch.setenv("AMPLIFIER_SOURCE_STORE", str(store))
+
+    coordinator, capabilities, spawn = _coordinator()
+    resolver = MagicMock()
+    resolver.resolve.return_value = bundle_skills
+    capabilities["mention_resolver"] = resolver
+    tool = SkillsTool({}, coordinator, resolved_dirs=[])
+    assert (await tool.execute({"source": "@mybundle:skills"})).success
+    result = await tool.execute({"skill_name": "probe"})
+    assert result.success
+    assert tool.skills["probe"].trusted is True
+    assert MARKER in spawn.await_args.kwargs["instruction"]

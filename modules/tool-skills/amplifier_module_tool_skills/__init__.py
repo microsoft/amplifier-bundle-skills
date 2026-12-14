@@ -49,15 +49,26 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _remote_cache_roots(config: dict[str, Any]) -> tuple[Path, ...]:
+def _is_bundle_namespace_selector(source: str) -> bool:
+    """Return True for genuine @bundle:path selectors (excluding @user:, @project:, and path mentions)."""
+    if not source.startswith("@") or ":" not in source:
+        return False
+    namespace = source[1:].split(":", 1)[0]
+    if not namespace or namespace in ("user", "project"):
+        return False
+    return "/" not in namespace and "\\" not in namespace
+
+
+def _remote_cache_roots(config: dict[str, Any], *, include_source_store: bool = True) -> tuple[Path, ...]:
     """Return resolved cache roots where remote skill checkouts may reside."""
     roots = [default_skills_cache_dir().resolve()]
     configured = configured_skills_cache_dir(config)
     if configured is not None:
         roots.append(configured.resolve())
-    source_store = os.environ.get("AMPLIFIER_SOURCE_STORE")
-    if source_store:
-        roots.append(Path(source_store).expanduser().resolve())
+    if include_source_store:
+        source_store = os.environ.get("AMPLIFIER_SOURCE_STORE")
+        if source_store:
+            roots.append(Path(source_store).expanduser().resolve())
     return tuple(roots)
 
 
@@ -1047,7 +1058,12 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
             for metadata in new_skills.values():
                 metadata.runtime_registered = True
                 metadata.hook_source_selector = source_str
-            cache_roots = () if source_str.startswith("@") else _remote_cache_roots(self.config)
+            try:
+                cache_roots = _remote_cache_roots(
+                    self.config, include_source_store=not _is_bundle_namespace_selector(source_str)
+                )
+            except (OSError, ValueError) as exc:
+                return ToolResult(success=False, error={"message": str(exc)})
             if is_remote_source(source_str):
                 for metadata in new_skills.values():
                     metadata.source = source_str
