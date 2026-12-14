@@ -884,6 +884,26 @@ The module applies defense-in-depth hardening for skill execution:
 - **HTTPS-only for remote sources** — Plain HTTP git URLs are rejected
 - **Symlink boundary checking** — Skill file access is confined to the repository root boundary
 
+### Runtime skill hooks
+
+Hooks from sources registered at runtime via `load_skill(source=...)` require a
+host approval decision via `coordinator.approval_system.request_approval`
+(options `allow`/`deny`, default `deny`) before activation, regardless of whether
+the source is local, a bundle namespace, or a Git URL. Registering a source or
+reading skill knowledge without hooks does not prompt.
+
+- **Exact allow caching:** Approved decisions are cached for the session against
+  the exact skill name, source selector, resolved directory, and hook config.
+  Denials, timeouts, errors, and missing adapters are not cached so later loads
+  can retry; skill text remains usable with `hooks_authorized: false`.
+- **Producer/consumer contract:** `skill:loaded` carries `hooks_authorized`
+  (literal boolean), `hooks_status`, `provenance`, and detached hook configs
+  (`hooks: None` on refusal). Prior hooks for the skill are unloaded before a
+  runtime authorization attempt.
+- **Scope:** Configured/default sources retain legacy composition behavior.
+  Authorization covers the hook configuration, not mutable external scripts, and
+  remains separate from remote shell preprocessing (`trusted`).
+
 ## auto_load
 
 Skills with `auto-load: true` (or `auto_load: true`) in their frontmatter activate automatically when the skills module mounts. This enables always-on, hook-based quality gates that run without explicit user invocation.
