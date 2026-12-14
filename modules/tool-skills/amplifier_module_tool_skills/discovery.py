@@ -83,8 +83,8 @@ class SkillMetadata:
     argument_hint: str | None = None  # Display hint for user-invocable command arguments
     completion_spec: dict[str, Any] | None = None  # Parsed amplifier.completions sidecar
     origin: dict[str, str] | None = None  # Host-assigned server identity + skill URI
-    # Producer-owned hook admission provenance, never parsed from frontmatter.
-    hook_registration: str = "discovered"
+    # Producer-owned runtime registration provenance, never parsed from frontmatter.
+    runtime_registered: bool = False
     hook_source_selector: str | None = None
 
 
