@@ -10,6 +10,7 @@ import asyncio
 import copy
 import json
 import logging
+import os
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -36,6 +37,7 @@ from amplifier_module_tool_skills.mcp_skills import MCPSkills, SkillSourceError,
 from amplifier_module_tool_skills.preprocessing import preprocess
 from amplifier_module_tool_skills.sources import (
     configured_skills_cache_dir,
+    default_skills_cache_dir,
     is_remote_source,
     resolve_skill_source,
     resolve_skill_sources,
@@ -47,6 +49,44 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _is_bundle_namespace_selector(source: str) -> bool:
+    """Return True for safe @bundle:relpath selectors (excluding @user:, @project:, drive paths, and traversal)."""
+    if not source.startswith("@") or ":" not in source:
+        return False
+    namespace, rel = source[1:].split(":", 1)
+    # Exclude empty/reserved prefixes, path separators, and 1-char Windows drive letters (@C:\...).
+    if len(namespace) <= 1 or namespace in ("user", "project"):
+        return False
+    if "/" in namespace or "\\" in namespace:
+        return False
+    normalized_rel = rel.replace("\\", "/")
+    if normalized_rel.startswith("/") or ":" in normalized_rel or ".." in Path(normalized_rel).parts:
+        return False
+    return True
+
+
+def _path_in_roots(path: Path, roots: tuple[Path, ...]) -> bool:
+    """Return True (fail-closed) if path resolves inside roots or cannot be resolved."""
+    try:
+        resolved = path.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return True
+    return any(resolved.is_relative_to(root) for root in roots)
+
+
+def _remote_cache_roots(config: dict[str, Any], *, include_source_store: bool = True) -> tuple[Path, ...]:
+    """Return resolved cache roots where remote skill checkouts may reside."""
+    roots = [default_skills_cache_dir().resolve()]
+    configured = configured_skills_cache_dir(config)
+    if configured is not None:
+        roots.append(configured.resolve())
+    if include_source_store:
+        source_store = os.environ.get("AMPLIFIER_SOURCE_STORE")
+        if source_store:
+            roots.append(Path(source_store).expanduser().resolve())
+    return tuple(roots)
+
+
 @dataclass
 class _SourceSlot:
     """Keep a configured source's position even when its resolver arrives late."""
@@ -55,6 +95,7 @@ class _SourceSlot:
     path: Path | None = None
     skills: dict[str, SkillMetadata] = field(default_factory=dict)
     runtime_registered: bool = False
+    untrusted_roots: tuple[Path, ...] = ()
 
     def discover(self) -> None:
         if self.path is None:
@@ -67,6 +108,10 @@ class _SourceSlot:
             for metadata in self.skills.values():
                 metadata.source = self.source
                 metadata.trusted = False
+        elif self.untrusted_roots:
+            for metadata in self.skills.values():
+                if _path_in_roots(metadata.path, self.untrusted_roots):
+                    metadata.trusted = False
 
 
 def _detect_fork_session(coordinator: "ModuleCoordinator") -> bool:
@@ -1028,15 +1073,31 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
             for metadata in new_skills.values():
                 metadata.runtime_registered = True
                 metadata.hook_source_selector = source_str
+            try:
+                cache_roots = _remote_cache_roots(
+                    self.config, include_source_store=not _is_bundle_namespace_selector(source_str)
+                )
+            except (OSError, RuntimeError, ValueError) as exc:
+                return ToolResult(success=False, error={"message": str(exc)})
             if is_remote_source(source_str):
                 for metadata in new_skills.values():
                     metadata.source = source_str
                     metadata.trusted = False
+            elif cache_roots:
+                for metadata in new_skills.values():
+                    if _path_in_roots(metadata.path, cache_roots):
+                        metadata.trusted = False
 
             # Retain dynamic sources across later ordered merges.
             if self._source_slots:
                 self._source_slots.append(
-                    _SourceSlot(source_str, resolved_path, new_skills, runtime_registered=True)
+                    _SourceSlot(
+                        source_str,
+                        resolved_path,
+                        new_skills,
+                        runtime_registered=True,
+                        untrusted_roots=cache_roots,
+                    )
                 )
             # Merge with first-match-wins: existing skills take priority
             added = []
