@@ -50,13 +50,28 @@ logger = logging.getLogger(__name__)
 
 
 def _is_bundle_namespace_selector(source: str) -> bool:
-    """Return True for genuine @bundle:path selectors (excluding @user:, @project:, and path mentions)."""
+    """Return True for safe @bundle:relpath selectors (excluding @user:, @project:, drive paths, and traversal)."""
     if not source.startswith("@") or ":" not in source:
         return False
-    namespace = source[1:].split(":", 1)[0]
-    if not namespace or namespace in ("user", "project"):
+    namespace, rel = source[1:].split(":", 1)
+    # Exclude empty/reserved prefixes, path separators, and 1-char Windows drive letters (@C:\...).
+    if len(namespace) <= 1 or namespace in ("user", "project"):
         return False
-    return "/" not in namespace and "\\" not in namespace
+    if "/" in namespace or "\\" in namespace:
+        return False
+    normalized_rel = rel.replace("\\", "/")
+    if normalized_rel.startswith("/") or ".." in Path(normalized_rel).parts:
+        return False
+    return True
+
+
+def _path_in_roots(path: Path, roots: tuple[Path, ...]) -> bool:
+    """Return True (fail-closed) if path resolves inside roots or cannot be resolved."""
+    try:
+        resolved = path.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return True
+    return any(resolved.is_relative_to(root) for root in roots)
 
 
 def _remote_cache_roots(config: dict[str, Any], *, include_source_store: bool = True) -> tuple[Path, ...]:
@@ -95,7 +110,7 @@ class _SourceSlot:
                 metadata.trusted = False
         elif self.untrusted_roots:
             for metadata in self.skills.values():
-                if any(metadata.path.resolve().is_relative_to(r) for r in self.untrusted_roots):
+                if _path_in_roots(metadata.path, self.untrusted_roots):
                     metadata.trusted = False
 
 
@@ -1062,7 +1077,7 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
                 cache_roots = _remote_cache_roots(
                     self.config, include_source_store=not _is_bundle_namespace_selector(source_str)
                 )
-            except (OSError, ValueError) as exc:
+            except (OSError, RuntimeError, ValueError) as exc:
                 return ToolResult(success=False, error={"message": str(exc)})
             if is_remote_source(source_str):
                 for metadata in new_skills.values():
@@ -1070,7 +1085,7 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
                     metadata.trusted = False
             elif cache_roots:
                 for metadata in new_skills.values():
-                    if any(metadata.path.resolve().is_relative_to(root) for root in cache_roots):
+                    if _path_in_roots(metadata.path, cache_roots):
                         metadata.trusted = False
 
             # Retain dynamic sources across later ordered merges.

@@ -203,6 +203,8 @@ async def test_explicit_untrusted_metadata_blocks_even_with_local_path(tmp_path)
         "source_store",
         "mention_tilde",
         "mention_user",
+        "mention_bundle_traversal",
+        "mention_windows_drive",
     ],
 )
 async def test_runtime_source_pointing_into_remote_cache_is_untrusted(
@@ -218,7 +220,7 @@ async def test_runtime_source_pointing_into_remote_cache_is_untrusted(
     if mode == "configured_cache":
         cache_root = tmp_path / "custom_cache"
         config["cache_dir"] = str(cache_root)
-    elif mode == "source_store":
+    elif mode in ("source_store", "mention_bundle_traversal", "mention_windows_drive"):
         cache_root = tmp_path / "shared_store"
         monkeypatch.setenv("AMPLIFIER_SOURCE_STORE", str(cache_root))
     else:
@@ -241,6 +243,16 @@ async def test_runtime_source_pointing_into_remote_cache_is_untrusted(
         capabilities["mention_resolver"] = resolver
     elif mode == "mention_user":
         selector = "@user:cache/skills/skills-deadbeef"
+        resolver = MagicMock()
+        resolver.resolve.return_value = cached_repo
+        capabilities["mention_resolver"] = resolver
+    elif mode == "mention_bundle_traversal":
+        selector = "@mybundle:../../skills-deadbeef"
+        resolver = MagicMock()
+        resolver.resolve.return_value = cached_repo
+        capabilities["mention_resolver"] = resolver
+    elif mode == "mention_windows_drive":
+        selector = "@C:\\shared_store\\skills-deadbeef"
         resolver = MagicMock()
         resolver.resolve.return_value = cached_repo
         capabilities["mention_resolver"] = resolver
@@ -280,3 +292,13 @@ async def test_bundle_namespace_in_source_store_retains_authored_trust(tmp_path,
     assert result.success
     assert tool.skills["probe"].trusted is True
     assert MARKER in spawn.await_args.kwargs["instruction"]
+
+
+def test_path_in_roots_fails_closed_on_resolution_error(tmp_path):
+    from amplifier_module_tool_skills import _path_in_roots
+
+    class BrokenPath:
+        def resolve(self):
+            raise RuntimeError("symlink loop")
+
+    assert _path_in_roots(BrokenPath(), (tmp_path,)) is True
