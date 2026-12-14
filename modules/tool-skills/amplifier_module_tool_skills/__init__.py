@@ -60,7 +60,7 @@ def _is_bundle_namespace_selector(source: str) -> bool:
     if "/" in namespace or "\\" in namespace:
         return False
     normalized_rel = rel.replace("\\", "/")
-    if normalized_rel.startswith("/") or ".." in Path(normalized_rel).parts:
+    if normalized_rel.startswith("/") or ":" in normalized_rel or ".." in Path(normalized_rel).parts:
         return False
     return True
 
