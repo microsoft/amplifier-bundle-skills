@@ -829,15 +829,24 @@ Discovery: configured directories (workspace, user, custom paths), first-match-w
                 timeout=65.0,
             )
         except Exception:
+            response = None
+            failed = True
+        else:
+            failed = False
+
+        try:
+            still_current = (
+                self.skills.get(skill_name) is metadata
+                and self._hook_request(skill_name, metadata) == request
+            )
+        except (TypeError, ValueError, RecursionError):
+            still_current = False
+        if not still_current:
+            return False, "superseded", hooks, skill_directory
+        if failed:
             return False, "approval_error", hooks, skill_directory
 
         if isinstance(response, str) and response == "allow":
-            try:
-                still_current = self.skills.get(skill_name) is metadata and self._hook_request(skill_name, metadata) == request
-            except (TypeError, ValueError, RecursionError):
-                still_current = False
-            if not still_current:
-                return False, "superseded", hooks, skill_directory
             self._authorized_hook_requests.add(request)
             return True, "authorized", hooks, skill_directory
         if isinstance(response, str) and response == "deny":

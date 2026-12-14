@@ -262,7 +262,8 @@ async def test_configured_hooks_keep_legacy_policy_without_extra_unload(
 
 
 @pytest.mark.asyncio
-async def test_late_configured_source_unloads_and_supersedes_runtime_skill(tmp_path):
+@pytest.mark.parametrize("reply", ["allow", "deny", TimeoutError()])
+async def test_late_configured_source_unloads_and_supersedes_inflight_approval(tmp_path, reply):
     configured_dir, lower_dir = tmp_path / "configured", tmp_path / "lower"
     make_skill(configured_dir, hooks=None)
     make_skill(lower_dir, hooks=HOOKS)
@@ -287,14 +288,16 @@ async def test_late_configured_source_unloads_and_supersedes_runtime_skill(tmp_p
     assert tool.skills["probe"].runtime_registered is False
     assert tool.skills["probe"].hooks is None
 
-    # 2. In-flight runtime approval is superseded if catalog winner changes mid-await.
+    # 2. In-flight runtime approval (allow, deny, or error) is superseded if winner changes mid-await.
     runtime_only = tmp_path / "runtime2"
     make_skill(runtime_only, hooks=HOOKS)
     tool2, coord2 = await runtime_tool(runtime_only)
 
     async def replace_during_approval(**kwargs):
         tool2.skills["probe"] = copy.deepcopy(tool2.skills["probe"])
-        return "allow"
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
 
     coord2.approval_system.request_approval.side_effect = replace_during_approval
     res = await tool2.execute({"skill_name": "probe"})
