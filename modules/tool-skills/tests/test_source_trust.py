@@ -190,3 +190,50 @@ async def test_explicit_untrusted_metadata_blocks_even_with_local_path(tmp_path)
     assert result.success
     assert BLOCKED in spawn.await_args.kwargs["instruction"]
     assert MARKER not in spawn.await_args.kwargs["instruction"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["direct", "parent", "symlink", "configured_cache", "source_store"])
+async def test_runtime_source_pointing_into_remote_cache_is_untrusted(
+    tmp_path, monkeypatch, mode
+):
+    amp_home = tmp_path / "amp_home"
+    monkeypatch.setenv("AMPLIFIER_HOME", str(amp_home))
+    monkeypatch.delenv("AMPLIFIER_SOURCE_STORE", raising=False)
+
+    config: dict = {}
+    if mode == "configured_cache":
+        cache_root = tmp_path / "custom_cache"
+        config["cache_dir"] = str(cache_root)
+    elif mode == "source_store":
+        cache_root = tmp_path / "shared_store"
+        monkeypatch.setenv("AMPLIFIER_SOURCE_STORE", str(cache_root))
+    else:
+        cache_root = amp_home / "cache" / "skills"
+
+    cached_repo = cache_root / "skills-deadbeef"
+    _skill(cached_repo)
+
+    if mode == "parent":
+        selector = str(amp_home / "cache")
+    elif mode == "symlink":
+        link = tmp_path / "local-link"
+        link.symlink_to(cached_repo)
+        selector = str(link)
+    else:
+        selector = str(cached_repo)
+
+    coordinator, _, spawn = _coordinator()
+    tool = SkillsTool(config, coordinator, resolved_dirs=[])
+    reg = await tool.execute({"source": selector})
+    assert reg.success
+    result = await tool.execute({"skill_name": "probe"})
+    assert result.success
+    assert tool.skills["probe"].trusted is False
+    assert BLOCKED in spawn.await_args.kwargs["instruction"]
+    assert MARKER not in spawn.await_args.kwargs["instruction"]
+
+    # Re-discovering a retained runtime slot preserves untrusted classification.
+    if tool._source_slots:
+        tool._source_slots[-1].discover()
+        assert tool._source_slots[-1].skills["probe"].trusted is False
