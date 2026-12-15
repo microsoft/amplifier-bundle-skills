@@ -127,7 +127,7 @@ def is_remote_source(source: str) -> bool:
     Returns:
         True if source is a secure remote URL, False if local path or http://.
     """
-    return source.startswith("git+") or source.startswith("https://")
+    return source.startswith(("git+https://", "https://"))
 
 
 async def resolve_skill_source(

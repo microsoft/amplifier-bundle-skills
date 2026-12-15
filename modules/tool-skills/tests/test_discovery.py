@@ -96,21 +96,48 @@ def test_discover_skills_nonexistent():
 
 
 def test_http_source_rejected():
-    """Verify is_remote_source rejects http:// to prevent MITM attacks.
+    """Verify is_remote_source only accepts git+https:// and https:// URLs.
 
-    https:// and git+https:// are accepted as secure remote sources.
-    http:// must be rejected (plaintext, vulnerable to MITM).
+    https:// and git+https:// are accepted as remote sources.
+    Plain http:// and non-HTTPS git+ schemes must be rejected.
     Local paths must also return False.
     """
     # Secure remote sources — must be accepted
     assert is_remote_source("https://example.com/skills") is True
     assert is_remote_source("git+https://github.com/org/repo") is True
 
-    # Insecure http:// — must be rejected (MITM risk)
+    # Insecure or non-HTTPS remote schemes — must be rejected
     assert is_remote_source("http://example.com/skills") is False
+    assert is_remote_source("git+http://example.com/skills") is False
+    assert is_remote_source("git+HTTP://example.com/skills") is False
+    assert is_remote_source("git+ssh://git@example.com/org/repo") is False
+    assert is_remote_source("git+file:///tmp/repo") is False
+    assert is_remote_source("git+ext::sh -c true") is False
+    assert is_remote_source("git://example.com/org/repo") is False
 
     # Local paths — must return False
     assert is_remote_source("/local/path/to/skills") is False
+
+
+@pytest.mark.asyncio
+async def test_resolve_skill_source_does_not_clone_git_http(tmp_path: Path, monkeypatch):
+    """Non-HTTPS git+ sources must not invoke remote cloning."""
+    from amplifier_module_tool_skills import sources as sources_mod
+
+    called = False
+
+    async def fail_if_called(*args, **kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("_resolve_remote_source should not be called")
+
+    monkeypatch.setattr(sources_mod, "_resolve_remote_source", fail_if_called)
+
+    result = await sources_mod.resolve_skill_source(
+        "git+http://example.com/org/repo@main", cache_dir=tmp_path
+    )
+    assert result is None
+    assert called is False
 
 
 def test_discover_skills_through_symlink(tmp_path: Path):
