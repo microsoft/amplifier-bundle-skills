@@ -176,6 +176,17 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(1, status)
         self.assertEqual("malformed_schema", payload["code"])
         self.assertNotIn("sk-secret", json.dumps(payload))
+        # Legacy CLI-shaped objects with config_summary must also be rejected on --providers-json.
+        legacy_shape = [{"name": "one", "enabled": True, "behaviors": [], "config_summary": {"type": "openai", "model": "nova-6", "priority": "1", "scope": "project"}}]
+        payload, status = discovery.run_request(providers_json=json.dumps(legacy_shape), config_id="one")
+        self.assertEqual(1, status)
+        self.assertEqual("malformed_schema", payload["code"])
+        # Oversized inline JSON and multiple stdin consumers must fail cleanly.
+        oversized = "[" + (" " * (discovery._MAX_SUPPLIED_JSON_BYTES + 10)) + "]"
+        payload, status = discovery.run_request(providers_json=oversized, list_providers=True)
+        self.assertEqual((1, "malformed_schema"), (status, payload["code"]))
+        payload, status = discovery.run_request(providers_json="-", reviewers_json="-")
+        self.assertEqual((2, "usage_error"), (status, payload["code"]))
 
     def test_providers_json_supports_file_and_stdin_inputs(self):
         import tempfile
@@ -245,6 +256,21 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(0, status)
         self.assertEqual("claude-sonnet-5-5", payload["model"])
         self.assertEqual("auto_fresh_context_same_model", payload["resolution"])
+
+        # 5. Type-only exclude must not mislabel same-family endpoint as distinct
+        payload, status = discovery.run_request(
+            providers_json=json.dumps(solo),
+            auto=True,
+            exclude_provider="anthropic",
+        )
+        self.assertEqual(0, status)
+        self.assertEqual("auto_fresh_context_same_model", payload["resolution"])
+
+        # 6. Unanchored --auto (no excludes and no unique active provider) must disclose honestly
+        payload, status = discovery.run_request(providers_json=json.dumps(multi), auto=True)
+        self.assertEqual(0, status)
+        self.assertEqual("auto_default_reviewer", payload["resolution"])
+        self.assertEqual("gem-1", payload["provider_id"])
 
 
 if __name__ == "__main__":

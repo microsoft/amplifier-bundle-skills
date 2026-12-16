@@ -119,11 +119,18 @@ def _normal_portable_item(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def normalize_portable_items(items: Any) -> list[dict[str, Any]]:
+    if not isinstance(items, list):
+        _fail_schema()
+    result = [_normal_portable_item(item) if isinstance(item, dict) else _fail_schema() for item in items]
+    if len({_normal(item["id"]) for item in result}) != len(result):
+        _fail("duplicate_id", "Provider configuration contains duplicate provider ids.")
+    return result
+
+
 def _normal_item(item: Any) -> dict[str, Any]:
     if not isinstance(item, dict) or type(item.get("enabled")) is not bool:
         _fail_schema()
-    if "id" in item and "config_summary" not in item:
-        return _normal_portable_item(item)
     name = _string(item, "name")
     active = name.startswith("★ ")
     if active:
@@ -145,6 +152,8 @@ def _normal_item(item: Any) -> dict[str, Any]:
 def normalize_items(items: Any) -> list[dict[str, Any]]:
     if not isinstance(items, list):
         _fail_schema()
+    if items and all(isinstance(item, dict) and "id" in item and "config_summary" not in item for item in items):
+        return normalize_portable_items(items)
     result = [_normal_item(item) for item in items]
     if len({_normal(item["id"]) for item in result}) != len(result):
         _fail("duplicate_id", "Provider configuration contains duplicate provider ids.")
@@ -377,10 +386,16 @@ def resolve_auto(
     known = normalize_inventories(inventories, candidates)
     excluded_id = _normal(exclude_provider) if isinstance(exclude_provider, str) and exclude_provider.strip() else None
     excluded_model = _normal(exclude_model) if isinstance(exclude_model, str) and exclude_model.strip() else None
-    excluded_type = next(
-        (_normal(c["provider_type"]) for c in candidates if excluded_id and _normal(c["id"]) == excluded_id),
-        excluded_id,
-    )
+    matched_endpoint = next((c for c in candidates if excluded_id and _normal(c["id"]) == excluded_id), None)
+    if excluded_id is None and excluded_model is None:
+        active_candidates = [c for c in candidates if c["active"]]
+        if len(active_candidates) == 1:
+            matched_endpoint = active_candidates[0]
+            excluded_id = _normal(matched_endpoint["id"])
+            if matched_endpoint["default_model"]:
+                excluded_model = _normal(matched_endpoint["default_model"])
+    excluded_type = _normal(matched_endpoint["provider_type"]) if matched_endpoint is not None else excluded_id
+    anchored = excluded_id is not None or excluded_model is not None
 
     def _entry_for(candidate: dict[str, Any]) -> dict[str, str] | None:
         models = [entry for entry in known.get(candidate["id"], []) if entry["availability"] != "unavailable"]
@@ -390,6 +405,15 @@ def resolve_auto(
         return models[0] if models else None
 
     ordered = sorted(candidates, key=lambda c: (c["priority"], 0 if c["active"] else 1, _normal(c["id"])))
+
+    if not anchored:
+        for candidate in ordered:
+            entry = _entry_for(candidate)
+            if entry is not None:
+                result = _result(candidate, entry, "auto_default_reviewer")
+                result["disclosure"].insert(0, "No current provider or model was excluded; selected the highest-priority configured provider.")
+                return result
+        _fail("missing_model", "No enabled provider has a concrete default or known model.")
 
     for resolution_kind, note, matcher in (
         (
@@ -404,7 +428,7 @@ def resolve_auto(
         (
             "auto_distinct_endpoint",
             "Automatically selected another configured provider endpoint for an independent review.",
-            lambda c, _entry: excluded_id is None or _normal(c["id"]) != excluded_id,
+            lambda c, _entry: matched_endpoint is not None and _normal(c["id"]) != excluded_id,
         ),
     ):
         for candidate in ordered:

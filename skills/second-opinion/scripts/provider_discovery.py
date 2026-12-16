@@ -21,6 +21,7 @@ from provider_resolution import (
     concrete_model,
     normalize_inventories,
     normalize_items,
+    normalize_portable_items,
     resolve_auto,
     resolve_provider,
     resolve_request,
@@ -142,14 +143,18 @@ def discover_inventories(
 
 def _read_json_source(value: str, code: str) -> str:
     if value == "-":
-        raw = sys.stdin.read(_MAX_SUPPLIED_JSON_BYTES + 1)
+        try:
+            raw = sys.stdin.read(_MAX_SUPPLIED_JSON_BYTES + 1)
+        except (OSError, UnicodeDecodeError):
+            raise ResolutionError(code, "Structured input must be valid UTF-8 JSON.") from None
         if len(raw.encode("utf-8")) > _MAX_SUPPLIED_JSON_BYTES:
             raise ResolutionError(code, "Structured input exceeds maximum supported size.")
         return raw
     if value.startswith("@") and len(value) > 1:
         path = Path(value[1:])
         try:
-            data = path.read_bytes()
+            with path.open("rb") as stream:
+                data = stream.read(_MAX_SUPPLIED_JSON_BYTES + 1)
         except OSError:
             raise ResolutionError(code, "Structured input file could not be read.") from None
         if len(data) > _MAX_SUPPLIED_JSON_BYTES:
@@ -158,6 +163,8 @@ def _read_json_source(value: str, code: str) -> str:
             return data.decode("utf-8")
         except UnicodeDecodeError:
             raise ResolutionError(code, "Structured input must be valid UTF-8 JSON.") from None
+    if len(value.encode("utf-8")) > _MAX_SUPPLIED_JSON_BYTES:
+        raise ResolutionError(code, "Structured input exceeds maximum supported size.")
     return value
 
 
@@ -288,7 +295,7 @@ def _validate_request_options(
         or ((request is not None or reviewers_json is not None or auto) and model is not None)
         or ((exclude_provider is not None or exclude_model is not None) and not auto)
         or (concurrency is not None and reviewers_json is None)
-        or (providers_json == "-" and models_json == "-")
+        or sum(value == "-" for value in (providers_json, models_json, reviewers_json)) > 1
     )
     if invalid:
         raise ResolutionError("usage_error", "Invalid provider selection arguments.")
@@ -320,7 +327,12 @@ def run_request(
             raise ResolutionError("invalid_reviewers", "Reviewer list must be a non-empty array.")
         _validate_before_load(config_id, provider, model, request, reviewers, concurrency)
         host_supplied = providers_json is not None
-        items = supplied_providers if host_supplied else load_provider_list(cwd, command_runner=command_runner)
+        if host_supplied:
+            # Enforce the strict allowlisted portable schema strictly by input origin.
+            normalize_portable_items(supplied_providers)
+            items = supplied_providers
+        else:
+            items = load_provider_list(cwd, command_runner=command_runner)
         if list_providers:
             return _safe_provider_list(items), 0
         if list_models is not None:
