@@ -1,14 +1,14 @@
 ---
 name: second-opinion
-description: "Independent review of current work or a past session. USE WHEN a user wants a second opinion. DO NOT USE WHEN ordinary code review is wanted — use code-review."
+description: "Independent review of current work or a past session. USE WHEN a user wants a second opinion/sanity check, or on high-stakes work. DO NOT USE WHEN code-review fits."
 user-invocable: true
-version: 0.4.0
+version: 0.5.0
 ---
 
 # Second Opinion
 
-Request a read-only review from the reviewer configuration the user chooses.
-The job is simple: resolve that intent against available configuration and model
+Request a read-only review from an independent reviewer configuration.
+The job is simple: resolve the reviewer against the active host's available configuration and model
 inventory, assemble an evidence brief, delegate to that provider and model, and
 report the review.
 
@@ -23,18 +23,29 @@ Ask in natural language:
 /second-opinion Use the reviewers we named, with up to twenty running at once.
 ```
 
-The examples are illustrative. A bare request reviews current work but needs a
-reviewer choice. Honor an explicit selector, relevant user context, and a
-configured default in that order. If intent cannot safely identify an endpoint
-or known model, ask **one** plain question, for example, “Which reviewers should
-I ask?” Do not select an arbitrary provider or substring match. Reuse an earlier
-explicit reviewer selection only when it is unambiguous. When an inferred,
-unverified, or same-family substitute model is used, disclose that fact rather
-than treating inventory as execution proof.
+The examples are illustrative. Current work is the default source. Honor an
+explicit selector, relevant user context, and a configured default in that
+order.
 
-Current work is the default source. For a past session, require the exact
-session ID the user supplied or that already appears in the conversation. Ask
-for it when absent; do not discover a historical session from a description.
+- **No reviewer named (or proactive high-value review):** When the user asks for
+  a sanity check or second opinion without naming a model — or when finishing a
+  high-stakes recommendation, design, plan, or external deliverable where an
+  independent check adds clear value (skip for trivial or routine edits) — do
+  not force the user to know provider or model names. Use automatic reviewer
+  selection (`--auto`) to pick another configured provider/model when available,
+  or fall back to a fresh-context review on the user's sole configured model
+  when 0 extra providers are configured, and disclose which mode was used.
+- **Explicit reviewer named:** If an explicit reviewer intent cannot safely
+  identify an endpoint or known model, ask **one** plain question, for example,
+  “Which reviewers should I ask?” Do not select an arbitrary provider or
+  substring match, and never silently substitute an explicitly requested
+  reviewer. Reuse an earlier explicit reviewer selection only when it is
+  unambiguous. When an inferred, unverified, or same-family substitute model is
+  used, disclose that fact rather than treating inventory as execution proof.
+
+For a past session, require the exact session ID the user supplied or that
+already appears in the conversation. Ask for it when absent; do not discover a
+historical session from a description.
 
 ## Internal execution contract
 
@@ -42,9 +53,23 @@ for it when absent; do not discover a historical session from a description.
 
 Load this skill and retain the `skill_directory` returned by `load_skill`. Run
 `uv run --script "<skill_directory>/scripts/resolve_provider.py"` in the invoking
-working directory. For one reviewer, pass `--id <id>` (optionally `--model
-<model>`), `--provider <provider>` (optionally `--model <model>`), or `--request
-<phrase>`. The helper resolves exact configured IDs first; a provider-only
+working directory.
+
+**Host-agnostic provider discovery first:** Do not assume `amplifier-app-cli` is
+installed. Whenever the active host exposes non-secret configured provider and
+model inventory through mounted host controls (see your host's own guidance),
+prefer that active host inventory and pass it via `--providers-json` (inline
+JSON, `@<path>`, or `-` for stdin; strict allowlisted fields: `id`,
+`provider_type`, `enabled`, and optional `default_model`, `priority`, `scope`,
+`active`) along with `--models-json <mapping>` when available. Passing
+`--providers-json` bypasses CLI subprocesses and CLI Python imports completely.
+When no host inventory control is mounted, omit `--providers-json` to use the
+optional legacy CLI fallback.
+
+For one reviewer, pass `--id <id>` (optionally `--model <model>`), `--provider
+<provider>` (optionally `--model <model>`), `--request <phrase>`, or `--auto`
+(optionally with `--exclude-provider <id-or-type>` and `--exclude-model
+<model>` when no reviewer was explicitly named). The helper resolves exact configured IDs first; a provider-only
 request uses its uniquely lowest-priority configured default. A model phrase is
 matched only to configured IDs or discovered/supplied model IDs using normalized
 word and numeric atoms, never vendor nicknames or substrings.
@@ -60,7 +85,7 @@ version-coupled and feature-checked; if its APIs are absent or incompatible,
 report unavailable discovery rather than running setup or changing settings.
 
 Ask the helper for `--list-providers` or `--list-models <id>` when needed. It
-may use the optional read-only installed-app inventory adapter; provider lists
+may use host-supplied inventory or the optional read-only installed-app inventory adapter; provider lists
 and inventories are configuration evidence, not execution proof. Treat the
 helper's safe `discovery_status` and unavailable-provider-ID list as coverage
 gaps, not as proof that a model is absent. An agent may also inspect
@@ -213,13 +238,21 @@ delegate(
 
 Queue successful rows in resolver order using parallel delegations with no more
 than effective concurrency active. Reviewers never receive another reviewer's
-output. The no-tools restriction is an instruction, not a sandbox guarantee.
-Keep successful returns when other rows fail.
+output. Always start a fresh delegation (no resumed `session_id`) for each new
+topic or independent review; reuse a reviewer's `session_id` only for direct
+follow-up rounds on that same review. When `--auto` falls back to the same
+configured model, use `context_depth='none'` with a self-contained brief so the
+review gets an unanchored fresh-context pass. The no-tools restriction is an
+instruction, not a sandbox guarantee. Keep successful returns when other rows
+fail.
 
 ### Report
 
 Finish when delegations respond. Report actual resolver, delegation, empty, or
-incomplete-response errors plainly; never fabricate a successful review. For
+incomplete-response errors plainly; never fabricate a successful review. When a
+delegation response reports effective routing (such as `provider_routing`),
+confirm it matches the requested reviewer and disclose any mismatch plainly
+rather than reporting a fallback as the requested model. For
 each successful response, include one compact attribution line naming the
 selected reviewer/model and returned child session ID, then its findings and
 gaps. For batches, preserve row errors and summarize attributed agreement,

@@ -23,6 +23,7 @@ from provider_resolution import (  # noqa: E402 - legacy import compatibility
     concrete_model as concrete_model,
     normalize_inventories as normalize_inventories,
     normalize_items as normalize_items,
+    resolve_auto as resolve_auto,
     resolve_provider as resolve_provider,
     resolve_request as resolve_request,
     resolve_reviewers as resolve_reviewers,
@@ -54,8 +55,12 @@ class SafeJsonCommand(click.Command):
 @click.option("--provider", help="Configured provider type; omit --model to use its default.")
 @click.option("--model", help="Requested model ID, with equivalent-name and known-version matching.")
 @click.option("--request", help="Reviewer/model phrase such as a family, version, or latest family.")
+@click.option("--auto", is_flag=True, help="Select an automatic independent reviewer (distinct provider/model when available, else fresh-context default).")
+@click.option("--exclude-provider", default=None, help="Current provider id or type to avoid when --auto selects another reviewer.")
+@click.option("--exclude-model", default=None, help="Current model id to avoid when --auto selects another reviewer.")
 @click.option("--reviewers-json", help="Ordered batch of id, provider, or request selector objects.")
-@click.option("--models-json", help="Endpoint-ID mapping to model records (id, source, availability).")
+@click.option("--providers-json", help="Host-supplied non-secret provider list JSON, @path, or '-' (stdin); bypasses CLI discovery.")
+@click.option("--models-json", help="Endpoint-ID mapping to model records (JSON, @path, or '-' stdin).")
 @click.option("--concurrency", type=int, help="Maximum simultaneous reviewers, not inventory probe count.")
 @click.option("--cwd", default=None, help="Configuration context directory; defaults to the invoking cwd.")
 @click.option("--list-providers", is_flag=True, help="List safe configured endpoint metadata.")
