@@ -49,6 +49,12 @@ def _priority(value: Any) -> tuple[int, ...]:
     return tuple(int(part) for part in value.strip().split("."))
 
 
+def _portable_priority(value: Any) -> tuple[int, ...]:
+    if type(value) is int and value >= 0:
+        return (value,)
+    return _priority(value)
+
+
 def _normal(value: str) -> str:
     return unicodedata.normalize("NFKC", value).casefold().strip()
 
@@ -77,9 +83,47 @@ def _parts(value: str, *, phrase: bool = False) -> tuple[Counter[str], tuple[int
     return words, version, "latest" in words or "newest" in words
 
 
+_PORTABLE_PROVIDER_KEYS = frozenset({
+    "id",
+    "provider_type",
+    "enabled",
+    "default_model",
+    "priority",
+    "scope",
+    "active",
+})
+
+
+def _normal_portable_item(item: dict[str, Any]) -> dict[str, Any]:
+    if set(item) - _PORTABLE_PROVIDER_KEYS:
+        _fail_schema()
+    if type(item.get("enabled")) is not bool:
+        _fail_schema()
+    active = item.get("active", False)
+    if type(active) is not bool:
+        _fail_schema()
+    raw_model = item.get("default_model")
+    default = None if raw_model in (None, "-") else concrete_model(raw_model)
+    if raw_model not in (None, "-") and default is None:
+        _fail_schema()
+    priority = _portable_priority(item["priority"]) if "priority" in item and item["priority"] is not None else (100,)
+    scope = _string(item, "scope") if "scope" in item and item["scope"] is not None else "host"
+    return {
+        "id": _string(item, "id"),
+        "enabled": item["enabled"],
+        "provider_type": _string(item, "provider_type"),
+        "default_model": default,
+        "scope": scope,
+        "priority": priority,
+        "active": active,
+    }
+
+
 def _normal_item(item: Any) -> dict[str, Any]:
     if not isinstance(item, dict) or type(item.get("enabled")) is not bool:
         _fail_schema()
+    if "id" in item and "config_summary" not in item:
+        return _normal_portable_item(item)
     name = _string(item, "name")
     active = name.startswith("★ ")
     if active:
@@ -250,7 +294,7 @@ def _result(endpoint: dict[str, Any], record: dict[str, str], resolution: str, *
     disclosure = []
     if endpoint.get("active_tiebreak"):
         disclosure.append("The active configured provider broke an equal-priority endpoint tie.")
-    if resolution not in {"exact_id_default", "provider_default"}:
+    if resolution not in {"exact_id_default", "provider_default"} and not resolution.startswith("auto_"):
         disclosure.append("Model selection was inferred from the requested phrase or model.")
     if resolution == "family_substitute":
         disclosure.append("Requested model version was unavailable; a known same-family substitute was selected.")
@@ -317,6 +361,79 @@ def resolve_request(items: Any, request: Any, *, inventories: Any = None) -> dic
     matches, resolution = _rank_model(_options([candidate for candidate in candidates if candidate["enabled"]], known), request, phrase=True)
     endpoint, record, resolution = _choose(matches, requested=request, resolution=resolution)
     return _result(endpoint, record, resolution, requested=request)
+
+
+def resolve_auto(
+    items: Any,
+    *,
+    exclude_provider: str | None = None,
+    exclude_model: str | None = None,
+    inventories: Any = None,
+) -> dict[str, Any]:
+    """Select an automatic independent reviewer when the user did not name one."""
+    candidates = [candidate for candidate in normalize_items(items) if candidate["enabled"]]
+    if not candidates:
+        _fail("no_match", "No enabled provider is configured.")
+    known = normalize_inventories(inventories, candidates)
+    excluded_id = _normal(exclude_provider) if isinstance(exclude_provider, str) and exclude_provider.strip() else None
+    excluded_model = _normal(exclude_model) if isinstance(exclude_model, str) and exclude_model.strip() else None
+    excluded_type = next(
+        (_normal(c["provider_type"]) for c in candidates if excluded_id and _normal(c["id"]) == excluded_id),
+        excluded_id,
+    )
+
+    def _entry_for(candidate: dict[str, Any]) -> dict[str, str] | None:
+        models = [entry for entry in known.get(candidate["id"], []) if entry["availability"] != "unavailable"]
+        if candidate["default_model"]:
+            matched = next((entry for entry in models if _normal(entry["id"]) == _normal(candidate["default_model"])), None)
+            return matched or {"id": candidate["default_model"], "source": "supplied", "availability": "unknown"}
+        return models[0] if models else None
+
+    ordered = sorted(candidates, key=lambda c: (c["priority"], 0 if c["active"] else 1, _normal(c["id"])))
+
+    for resolution_kind, note, matcher in (
+        (
+            "auto_distinct_provider",
+            "Automatically selected a distinct configured provider for an independent review.",
+            lambda c, entry: (
+                (excluded_id is None or _normal(c["id"]) != excluded_id)
+                and (excluded_type is None or _normal(c["provider_type"]) != excluded_type)
+                and (excluded_model is None or _normal(entry["id"]) != excluded_model)
+            ),
+        ),
+        (
+            "auto_distinct_endpoint",
+            "Automatically selected another configured provider endpoint for an independent review.",
+            lambda c, _entry: excluded_id is None or _normal(c["id"]) != excluded_id,
+        ),
+    ):
+        for candidate in ordered:
+            entry = _entry_for(candidate)
+            if entry is not None and matcher(candidate, entry):
+                result = _result(candidate, entry, resolution_kind)
+                result["disclosure"].insert(0, note)
+                return result
+
+    for candidate in ordered:
+        distinct_models = [
+            entry
+            for entry in known.get(candidate["id"], [])
+            if entry["availability"] != "unavailable"
+            and (excluded_model is None or _normal(entry["id"]) != excluded_model)
+        ]
+        if distinct_models:
+            result = _result(candidate, distinct_models[0], "auto_distinct_model")
+            result["disclosure"].insert(0, "No second provider is configured; selected another available model for an independent review.")
+            return result
+
+    for candidate in ordered:
+        entry = _entry_for(candidate)
+        if entry is not None:
+            result = _result(candidate, entry, "auto_fresh_context_same_model")
+            result["disclosure"].insert(0, "No additional provider or model is configured; selected a fresh-context review on the configured default model.")
+            return result
+
+    _fail("missing_model", "No enabled provider has a concrete default or known model.")
 
 
 def _concurrency(value: Any) -> int:

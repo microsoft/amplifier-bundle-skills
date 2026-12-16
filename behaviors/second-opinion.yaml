@@ -1,0 +1,12 @@
+bundle:
+  name: second-opinion
+  version: 0.5.0
+  description: Focused portable behavior exposing the second-opinion review skill.
+  namespace_root: ..
+
+tools:
+  - module: tool-skills
+    source: git+https://github.com/microsoft/amplifier-bundle-skills@main#subdirectory=modules/tool-skills
+    config:
+      skills:
+        - "@second-opinion:skills/second-opinion"

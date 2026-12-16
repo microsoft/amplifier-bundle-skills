@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 from typing import Any, Callable
 
 from provider_resolution import (
@@ -20,10 +21,13 @@ from provider_resolution import (
     concrete_model,
     normalize_inventories,
     normalize_items,
+    resolve_auto,
     resolve_provider,
     resolve_request,
     resolve_reviewers,
 )
+
+_MAX_SUPPLIED_JSON_BYTES = 1_048_576
 
 
 _SAFE_FAILURES = {
@@ -136,13 +140,59 @@ def discover_inventories(
     return records, status, sorted(unavailable, key=_normal_id)
 
 
+def _read_json_source(value: str, code: str) -> str:
+    if value == "-":
+        raw = sys.stdin.read(_MAX_SUPPLIED_JSON_BYTES + 1)
+        if len(raw.encode("utf-8")) > _MAX_SUPPLIED_JSON_BYTES:
+            raise ResolutionError(code, "Structured input exceeds maximum supported size.")
+        return raw
+    if value.startswith("@") and len(value) > 1:
+        path = Path(value[1:])
+        try:
+            data = path.read_bytes()
+        except OSError:
+            raise ResolutionError(code, "Structured input file could not be read.") from None
+        if len(data) > _MAX_SUPPLIED_JSON_BYTES:
+            raise ResolutionError(code, "Structured input exceeds maximum supported size.")
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ResolutionError(code, "Structured input must be valid UTF-8 JSON.") from None
+    return value
+
+
 def _parse_json(value: str | None, code: str) -> Any:
     if value is None:
         return None
+    if not isinstance(value, str):
+        raise ResolutionError(code, "Structured input must be valid JSON.")
+    raw = _read_json_source(value, code)
     try:
-        return json.loads(value)
+        return json.loads(raw)
     except (TypeError, json.JSONDecodeError):
         raise ResolutionError(code, "Structured input must be valid JSON.")
+
+
+def _resolve_inventories(
+    items: Any, cwd: str, supplied: Any, provider_ids: list[str],
+    *, host_supplied_providers: bool,
+    inventory_loader: Callable[[str, str], tuple[list[dict[str, Any]], bool]] | None = None,
+) -> tuple[Any, str, list[str]]:
+    if supplied is not None:
+        return supplied, "supplied", []
+    if host_supplied_providers:
+        # Never fall back to probing a separate CLI environment when the active
+        # host supplied its own provider list.
+        if not provider_ids:
+            return {}, "not_requested", []
+        candidates = normalize_items(items)
+        wanted = {_normal_id(value) for value in provider_ids}
+        selected = sorted(
+            (c["id"] for c in candidates if c["enabled"] and _normal_id(c["id"]) in wanted),
+            key=_normal_id,
+        )
+        return {}, ("unavailable" if selected else "not_requested"), selected
+    return discover_inventories(items, cwd, supplied, provider_ids, inventory_loader=inventory_loader)
 
 
 def _validate_before_load(
@@ -206,18 +256,49 @@ def _safe_provider_list(items: Any) -> dict[str, Any]:
     return {"ok": True, "providers": [{"id": candidate["id"], "provider_type": candidate["provider_type"], "enabled": candidate["enabled"], "default_model": candidate["default_model"], "priority": ".".join(str(part) for part in candidate["priority"])} for candidate in normalize_items(items)]}
 
 
-def _safe_model_list(items: Any, config_id: str, cwd: str, supplied: Any, inventory_loader: Any) -> dict[str, Any]:
+def _safe_model_list(
+    items: Any, config_id: str, cwd: str, supplied: Any, inventory_loader: Any,
+    *, host_supplied_providers: bool = False,
+) -> dict[str, Any]:
     candidates = normalize_items(items)
     selected = [candidate for candidate in candidates if _normal_id(candidate["id"]) == _normal_id(config_id)]
     if not selected:
         raise ResolutionError("unknown_id", "The requested provider id is not configured.")
-    inventories, status, unavailable = discover_inventories(items, cwd, supplied, [selected[0]["id"]], inventory_loader=inventory_loader)
+    inventories, status, unavailable = _resolve_inventories(
+        items, cwd, supplied, [selected[0]["id"]],
+        host_supplied_providers=host_supplied_providers,
+        inventory_loader=inventory_loader,
+    )
     return {"ok": True, "provider_id": selected[0]["id"], "models": normalize_inventories(inventories, candidates).get(selected[0]["id"], []), "discovery_status": status, "inventory_unavailable_provider_ids": unavailable}
+
+
+def _validate_request_options(
+    *, config_id: str | None, provider: str | None, model: str | None,
+    request: str | None, auto: bool, exclude_provider: str | None,
+    exclude_model: str | None, reviewers_json: str | None,
+    providers_json: str | None, models_json: str | None,
+    concurrency: int | None, list_providers: bool, list_models: str | None,
+) -> None:
+    selectors = sum(value is not None for value in (config_id, provider, request, reviewers_json)) + int(bool(auto))
+    actions = int(list_providers) + int(list_models is not None)
+    invalid = (
+        actions > 1
+        or (actions and (selectors or model is not None or concurrency is not None))
+        or (not actions and selectors != 1)
+        or ((request is not None or reviewers_json is not None or auto) and model is not None)
+        or ((exclude_provider is not None or exclude_model is not None) and not auto)
+        or (concurrency is not None and reviewers_json is None)
+        or (providers_json == "-" and models_json == "-")
+    )
+    if invalid:
+        raise ResolutionError("usage_error", "Invalid provider selection arguments.")
 
 
 def run_request(
     *, config_id: str | None = None, provider: str | None = None, model: str | None = None,
-    request: str | None = None, reviewers_json: str | None = None, models_json: str | None = None,
+    request: str | None = None, auto: bool = False, exclude_provider: str | None = None,
+    exclude_model: str | None = None, reviewers_json: str | None = None,
+    providers_json: str | None = None, models_json: str | None = None,
     concurrency: int | None = None, cwd: str | None = None, list_providers: bool = False,
     list_models: str | None = None, command_runner: Callable[..., Any] | None = None,
     inventory_loader: Callable[[str, str], tuple[list[dict[str, Any]], bool]] | None = None,
@@ -225,30 +306,42 @@ def run_request(
     """Return safe resolver JSON and its 0/1/2 status without any Click dependency."""
     cwd = cwd or os.getcwd()
     try:
-        selectors = sum(value is not None for value in (config_id, provider, request, reviewers_json))
-        actions = int(list_providers) + int(list_models is not None)
-        if actions > 1:
-            raise ResolutionError("usage_error", "Invalid provider selection arguments.")
-        if actions and (selectors or model is not None or concurrency is not None):
-            raise ResolutionError("usage_error", "Invalid provider selection arguments.")
-        if not actions and selectors != 1:
-            raise ResolutionError("usage_error", "Invalid provider selection arguments.")
-        if (request is not None or reviewers_json is not None) and model is not None:
-            raise ResolutionError("usage_error", "Invalid provider selection arguments.")
-        if concurrency is not None and reviewers_json is None:
-            raise ResolutionError("usage_error", "Invalid provider selection arguments.")
+        _validate_request_options(
+            config_id=config_id, provider=provider, model=model, request=request,
+            auto=auto, exclude_provider=exclude_provider, exclude_model=exclude_model,
+            reviewers_json=reviewers_json, providers_json=providers_json,
+            models_json=models_json, concurrency=concurrency,
+            list_providers=list_providers, list_models=list_models,
+        )
+        supplied_providers = _parse_json(providers_json, "malformed_schema")
         supplied = _parse_json(models_json, "invalid_inventory")
         reviewers = _parse_json(reviewers_json, "invalid_reviewers") if reviewers_json is not None else None
         if reviewers_json is not None and reviewers is None:
             raise ResolutionError("invalid_reviewers", "Reviewer list must be a non-empty array.")
         _validate_before_load(config_id, provider, model, request, reviewers, concurrency)
-        items = load_provider_list(cwd, command_runner=command_runner)
+        host_supplied = providers_json is not None
+        items = supplied_providers if host_supplied else load_provider_list(cwd, command_runner=command_runner)
         if list_providers:
             return _safe_provider_list(items), 0
         if list_models is not None:
-            return _safe_model_list(items, list_models, cwd, supplied, inventory_loader), 0
-        ids = _probe_ids(items, config_id, provider, model, request, reviewers)
-        inventories, discovery, unavailable = discover_inventories(items, cwd, supplied, ids, inventory_loader=inventory_loader)
+            return _safe_model_list(
+                items, list_models, cwd, supplied, inventory_loader,
+                host_supplied_providers=host_supplied,
+            ), 0
+        ids = (
+            [c["id"] for c in normalize_items(items) if c["enabled"]]
+            if auto else _probe_ids(items, config_id, provider, model, request, reviewers)
+        )
+        inventories, discovery, unavailable = _resolve_inventories(
+            items, cwd, supplied, ids,
+            host_supplied_providers=host_supplied,
+            inventory_loader=inventory_loader,
+        )
+        if auto:
+            return _annotate(
+                resolve_auto(items, exclude_provider=exclude_provider, exclude_model=exclude_model, inventories=inventories),
+                discovery, unavailable,
+            ), 0
         if reviewers_json is not None:
             result = resolve_reviewers(items, reviewers, concurrency=10 if concurrency is None else concurrency, inventories=inventories)
             return _annotate(result, discovery, unavailable), 0 if result["ok"] else (1 if result["resolved_count"] else 2)

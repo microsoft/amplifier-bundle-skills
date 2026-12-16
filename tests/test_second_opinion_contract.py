@@ -23,7 +23,7 @@ class SecondOpinionContractTests(unittest.TestCase):
         public = " ".join(self.public.split())
         self.assertIn("name: second-opinion", frontmatter)
         self.assertIn("user-invocable: true", frontmatter)
-        self.assertIn("version: 0.4.0", frontmatter)
+        self.assertIn("version: 0.5.0", frontmatter)
         matching_skills = [path for path in SKILL_PATH.parent.parent.glob("*/SKILL.md") if "name: second-opinion" in path.read_text(encoding="utf-8")]
         self.assertEqual([SKILL_PATH], matching_skills)
         description = re.search(r'^description: "(.*)"$', frontmatter, re.MULTILINE)[1]
@@ -40,11 +40,25 @@ class SecondOpinionContractTests(unittest.TestCase):
 
     def test_resolver_and_batch_contract(self):
         internal, delegate = " ".join(self.internal.split()), " ".join(self.delegate.split())
-        for phrase in ("skill_directory", "invoking working directory", "--id <id>", "--request <phrase>", "--list-providers", "--list-models <id>", "--models-json <mapping>", "--reviewers-json <array> --concurrency <N>", "argv-based process API", "`shlex.quote`", "Exit 0 means all rows resolved", "exit 1 means partial resolution", "exit 2 means no successful row", "ordered rows and `index` values", "duplicate configured provider/model pair", "defaults to 10, may exceed 10", "retry resolution once", "configuration evidence, not execution proof"):
+        for phrase in ("skill_directory", "invoking working directory", "--providers-json", "--auto", "--id <id>", "--request <phrase>", "--list-providers", "--list-models <id>", "--models-json <mapping>", "--reviewers-json <array> --concurrency <N>", "argv-based process API", "`shlex.quote`", "Exit 0 means all rows resolved", "exit 1 means partial resolution", "exit 2 means no successful row", "ordered rows and `index` values", "duplicate configured provider/model pair", "defaults to 10, may exceed 10", "retry resolution once", "configuration evidence, not execution proof"):
             self.assertIn(phrase, internal)
         self.assertIn("no more than effective concurrency active", delegate)
         self.assertIn("add a per-provider limit", internal)
         self.assertIn("Keep successful returns when other rows fail", delegate)
+        self.assertIn("Always start a fresh delegation (no resumed `session_id`)", delegate)
+        self.assertIn("provider_routing", delegate)
+        self.assertIn("0 extra providers", " ".join(self.public.split()))
+
+    def test_focused_second_opinion_behavior_manifest(self):
+        import yaml
+        behavior_path = Path(__file__).parents[1] / "behaviors" / "second-opinion.yaml"
+        manifest = yaml.safe_load(behavior_path.read_text(encoding="utf-8"))
+        self.assertEqual("second-opinion", manifest["bundle"]["name"])
+        self.assertEqual("..", manifest["bundle"]["namespace_root"])
+        tool = next(row for row in manifest["tools"] if row["module"] == "tool-skills")
+        self.assertEqual(["@second-opinion:skills/second-opinion"], tool["config"]["skills"])
+        self.assertTrue((Path(__file__).parents[1] / "skills" / "second-opinion" / "SKILL.md").is_file())
+        self.assertTrue((Path(__file__).parents[1] / "skills" / "second-opinion" / "scripts" / "resolve_provider.py").is_file())
 
     def test_single_and_batch_delegate_examples_have_only_five_keys(self):
         calls = self.delegate_calls()

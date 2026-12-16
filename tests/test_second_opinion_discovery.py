@@ -130,6 +130,122 @@ class DiscoveryTests(unittest.TestCase):
         self.assertTrue(json.loads(result.output)["ok"])
         self.assertEqual(1, run.call_count)
 
+    def test_providers_json_bypasses_cli_and_cli_inventory_completely(self):
+        providers = [
+            {"id": "openai-main", "provider_type": "openai", "enabled": True, "default_model": "gpt-6.3-nova", "priority": 2},
+            {"id": "anthropic-main", "provider_type": "anthropic", "enabled": True, "default_model": "claude-fable-5-2", "priority": 3},
+        ]
+        models = {
+            "openai-main": [{"id": "gpt-6.3-nova", "source": "live", "availability": "available"}],
+            "anthropic-main": [{"id": "claude-fable-5-2", "source": "live", "availability": "available"}],
+        }
+        runner = CliRunner()
+        with patch.object(discovery.subprocess, "run", side_effect=FileNotFoundError("no cli")) as run, \
+                patch.object(discovery, "probe_inventory", side_effect=AssertionError("must not probe CLI")):
+            result = runner.invoke(resolver.cli, [
+                "--providers-json", json.dumps(providers),
+                "--models-json", json.dumps(models),
+                "--reviewers-json", json.dumps([{"request": "nova 6.3"}, {"request": "fable 5.2"}]),
+            ])
+        self.assertEqual(0, result.exit_code)
+        payload = json.loads(result.output)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(2, payload["resolved_count"])
+        self.assertEqual("openai-main", payload["reviewers"][0]["provider_id"])
+        self.assertEqual("anthropic-main", payload["reviewers"][1]["provider_id"])
+        self.assertEqual(0, run.call_count)
+
+    def test_providers_json_without_models_json_never_probes_cli_inventory(self):
+        providers = [
+            {"id": "openai-main", "provider_type": "openai", "enabled": True, "default_model": "gpt-6.3-nova", "priority": 1},
+        ]
+        with patch.object(discovery.subprocess, "run", side_effect=FileNotFoundError("no cli")), \
+                patch.object(discovery, "probe_inventory", side_effect=AssertionError("must not probe CLI")):
+            payload, status = discovery.run_request(
+                providers_json=json.dumps(providers),
+                request="nova 6.3",
+            )
+        self.assertEqual(0, status)
+        self.assertEqual("openai-main", payload["provider_id"])
+        self.assertEqual("gpt-6.3-nova", payload["model"])
+        self.assertEqual("unavailable", payload["discovery_status"])
+
+    def test_providers_json_rejects_unknown_and_secret_keys(self):
+        bad = [{"id": "one", "provider_type": "openai", "enabled": True, "default_model": "nova-6", "api_key": "sk-secret"}]
+        payload, status = discovery.run_request(providers_json=json.dumps(bad), config_id="one")
+        self.assertEqual(1, status)
+        self.assertEqual("malformed_schema", payload["code"])
+        self.assertNotIn("sk-secret", json.dumps(payload))
+
+    def test_providers_json_supports_file_and_stdin_inputs(self):
+        import tempfile
+        providers = [{"id": "one", "provider_type": "openai", "enabled": True, "default_model": "nova-6", "priority": 1}]
+        runner = CliRunner()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "providers.json"
+            path.write_text(json.dumps(providers), encoding="utf-8")
+            res_file = runner.invoke(resolver.cli, ["--providers-json", f"@{path}", "--id", "one"])
+            self.assertEqual(0, res_file.exit_code)
+            self.assertEqual("one", json.loads(res_file.output)["provider_id"])
+        res_stdin = runner.invoke(resolver.cli, ["--providers-json", "-", "--id", "one"], input=json.dumps(providers))
+        self.assertEqual(0, res_stdin.exit_code)
+        self.assertEqual("one", json.loads(res_stdin.output)["provider_id"])
+
+    def test_auto_selection_prefers_distinct_provider_then_model_then_fresh_context_same_model(self):
+        # 1. Cross-family provider available
+        multi = [
+            {"id": "gem-1", "provider_type": "gemini", "enabled": True, "default_model": "gemini-4-neon", "priority": 1},
+            {"id": "oai-1", "provider_type": "openai", "enabled": True, "default_model": "gpt-6.3-nova", "priority": 2},
+        ]
+        payload, status = discovery.run_request(
+            providers_json=json.dumps(multi), auto=True, exclude_provider="gem-1", exclude_model="gemini-4-neon"
+        )
+        self.assertEqual(0, status)
+        self.assertEqual("oai-1", payload["provider_id"])
+        self.assertEqual("auto_distinct_provider", payload["resolution"])
+
+        # 2. Same family, second configured endpoint available
+        same_family = [
+            {"id": "anth-1", "provider_type": "anthropic", "enabled": True, "default_model": "claude-opus-5-5", "priority": 1},
+            {"id": "anth-2", "provider_type": "anthropic", "enabled": True, "default_model": "claude-fable-5-2", "priority": 2},
+        ]
+        payload, status = discovery.run_request(
+            providers_json=json.dumps(same_family), auto=True, exclude_provider="anth-1", exclude_model="claude-opus-5-5"
+        )
+        self.assertEqual(0, status)
+        self.assertEqual("anth-2", payload["provider_id"])
+        self.assertEqual("auto_distinct_endpoint", payload["resolution"])
+
+        # 3. Single provider (0 extra providers), distinct model in inventory
+        solo = [{"id": "anth-1", "provider_type": "anthropic", "enabled": True, "default_model": "claude-sonnet-5-5", "priority": 1}]
+        models = {
+            "anth-1": [
+                {"id": "claude-opus-5-5", "source": "live", "availability": "available"},
+                {"id": "claude-sonnet-5-5", "source": "live", "availability": "available"},
+            ]
+        }
+        payload, status = discovery.run_request(
+            providers_json=json.dumps(solo),
+            models_json=json.dumps(models),
+            auto=True,
+            exclude_provider="anth-1",
+            exclude_model="claude-sonnet-5-5",
+        )
+        self.assertEqual(0, status)
+        self.assertEqual("claude-opus-5-5", payload["model"])
+        self.assertEqual("auto_distinct_model", payload["resolution"])
+
+        # 4. Single provider and single model (0 extra providers/models) -> fresh-context fallback
+        payload, status = discovery.run_request(
+            providers_json=json.dumps(solo),
+            auto=True,
+            exclude_provider="anth-1",
+            exclude_model="claude-sonnet-5-5",
+        )
+        self.assertEqual(0, status)
+        self.assertEqual("claude-sonnet-5-5", payload["model"])
+        self.assertEqual("auto_fresh_context_same_model", payload["resolution"])
+
 
 if __name__ == "__main__":
     unittest.main()
